@@ -1,0 +1,595 @@
+// Runs Claude Code / Codex as hidden background processes (uses the CLI's own
+// Pro/Plus login, no API key) and talks to Ollama over its local HTTP API.
+use crate::store::{home, now, Limit, Provider, Usage};
+use eframe::egui;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const NO_WINDOW: u32 = 0x0800_0000;
+pub const OLLAMA_DEFAULT: &str = "http://127.0.0.1:11434";
+
+pub enum Ev {
+    Text(String, bool), // text, starts a new block
+    Tool(String),
+    Session(String),
+    Usage(Usage),
+    Limits(Vec<Limit>),
+    Error(String),
+    Done,
+}
+
+#[derive(Default)]
+struct Ctl {
+    pid: Mutex<Option<u32>>,
+    stop: AtomicBool,
+}
+
+pub struct Job {
+    pub rx: Receiver<Ev>,
+    ctl: Arc<Ctl>,
+}
+
+impl Job {
+    pub fn stop(&self) {
+        self.ctl.stop.store(true, SeqCst);
+        if let Some(p) = *self.ctl.pid.lock().unwrap() {
+            let _ = hidden("taskkill").args(["/PID", &p.to_string(), "/T", "/F"]).status();
+        }
+    }
+}
+
+pub struct Req {
+    pub provider: Provider,
+    pub model: String,
+    pub prompt: String,
+    pub dir: String,
+    pub session: Option<String>,
+    pub auto: bool,
+    pub history: Vec<(bool, String)>, // (is_user, text), used by Ollama
+    pub ollama: String, // Ollama server URL
+}
+
+struct Tx(Sender<Ev>, egui::Context);
+impl Tx {
+    fn send(&self, e: Ev) {
+        let _ = self.0.send(e);
+        self.1.request_repaint();
+    }
+}
+
+fn hidden(p: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut c = Command::new(p);
+    c.creation_flags(NO_WINDOW);
+    c
+}
+
+pub fn start(r: Req, ctx: egui::Context) -> Job {
+    let (s, rx) = channel();
+    let ctl = Arc::new(Ctl::default());
+    let c = ctl.clone();
+    std::thread::spawn(move || {
+        let tx = Tx(s, ctx);
+        let res = match r.provider {
+            Provider::Claude => claude(&r, &tx, &c),
+            Provider::Codex => codex(&r, &tx, &c),
+            Provider::Ollama => ollama(&r, &tx, &c),
+        };
+        if let Err(e) = res {
+            if !c.stop.load(SeqCst) {
+                tx.send(Ev::Error(hint(e)));
+            }
+        }
+        tx.send(Ev::Done);
+    });
+    Job { rx, ctl }
+}
+
+/// Opens a visible terminal so the user can sign in with their subscription.
+pub fn login(p: Provider) {
+    let (name, extra): (&str, &[&str]) = match p {
+        Provider::Claude => ("claude", &[]),
+        Provider::Codex => ("codex", &["login"]),
+        Provider::Ollama => return,
+    };
+    let exe = find_exe(name).map_or(name.to_string(), |e| e.to_string_lossy().into());
+    let _ = hidden("cmd").args(["/c", "start", "Leaf - Anmeldung", "cmd", "/k", &exe]).args(extra).spawn();
+}
+
+fn hint(e: String) -> String {
+    let l = e.to_lowercase();
+    if ["login", "api key", "auth", "credential", "not logged"].iter().any(|k| l.contains(k)) {
+        format!("{e}\n\nNicht angemeldet? Öffne „Konten & Usage“ → Anmelden.")
+    } else {
+        e
+    }
+}
+
+pub fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() > n { s.chars().take(n).collect::<String>() + "…" } else { s.to_string() }
+}
+
+fn n(v: &Value, k: &str) -> u64 {
+    v[k].as_u64().unwrap_or(0)
+}
+
+fn find_exe(name: &str) -> Option<PathBuf> {
+    let out = hidden("where.exe").arg(name).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    let list: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let pick = |ext: &str| list.iter().find(|l| l.to_lowercase().ends_with(ext)).map(|l| PathBuf::from(*l));
+    let env = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_default());
+    pick(".exe").or_else(|| pick(".cmd")).or_else(|| {
+        [
+            home().join(".local").join("bin").join(format!("{name}.exe")),
+            env("APPDATA").join("npm").join(format!("{name}.cmd")),
+            env("LOCALAPPDATA").join("Programs").join("Ollama").join(format!("{name}.exe")),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .or_else(|| winget_exe(name))
+    })
+}
+
+/// winget portable packages (e.g. OpenAI.Codex) keep the exe in their package folder,
+/// named like `codex-x86_64-pc-windows-msvc.exe`, often without a PATH entry.
+fn winget_exe(name: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?).join("Microsoft").join("WinGet").join("Packages");
+    std::fs::read_dir(root).ok()?.flatten().find_map(|pkg| {
+        std::fs::read_dir(pkg.path()).ok()?.flatten().map(|e| e.path()).find(|p| {
+            let f = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            f == format!("{name}.exe") || (f.starts_with(&format!("{name}-x86_64")) && f.ends_with(".exe"))
+        })
+    })
+}
+
+// ---------- Setup / auto installer ----------
+
+#[derive(Default)]
+pub struct Setup {
+    pub have: [Option<bool>; 3],
+    pub busy: Option<Provider>,
+    pub msg: String,
+}
+
+fn exe_name(p: Provider) -> &'static str {
+    match p {
+        Provider::Claude => "claude",
+        Provider::Codex => "codex",
+        Provider::Ollama => "ollama",
+    }
+}
+
+const PATH_PS: &str = "$env:Path=[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User');";
+const WG: &str = "-e --silent --accept-source-agreements --accept-package-agreements --disable-interactivity";
+
+/// Reloads PATH from the registry so freshly installed tools are found.
+fn refresh_path() {
+    if let Ok(o) = hidden("powershell").args(["-NoProfile", "-Command", &format!("{PATH_PS} $env:Path")]).output() {
+        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !p.is_empty() {
+            std::env::set_var("PATH", p);
+        }
+    }
+}
+
+pub fn check(s: Arc<Mutex<Setup>>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        refresh_path();
+        let have = Provider::ALL.map(|p| Some(find_exe(exe_name(p)).is_some()));
+        s.lock().unwrap().have = have;
+        ctx.request_repaint();
+    });
+}
+
+pub fn install(list: Vec<Provider>, s: Arc<Mutex<Setup>>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let mut errs = vec![];
+        for p in list {
+            {
+                let mut g = s.lock().unwrap();
+                g.busy = Some(p);
+                g.msg = format!("Installiere {} …", p.name());
+            }
+            ctx.request_repaint();
+            let script = match p {
+                Provider::Claude => "irm https://claude.ai/install.ps1 | iex".to_string(),
+                Provider::Codex => format!("winget install --id OpenAI.Codex {WG}"),
+                Provider::Ollama => format!("winget install --id Ollama.Ollama {WG}"),
+            };
+            let out = hidden("powershell")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+                .stdin(Stdio::null())
+                .output();
+            refresh_path();
+            let ok = find_exe(exe_name(p)).is_some();
+            if !ok {
+                let detail = out.map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string()).unwrap_or_else(|e| e.to_string());
+                errs.push(format!("{}: {}", p.name(), trunc(if detail.is_empty() { "fehlgeschlagen" } else { &detail }, 200)));
+            }
+            if ok && p == Provider::Ollama && ollama_models(OLLAMA_DEFAULT).is_none() {
+                if let Some(e) = find_exe("ollama") {
+                    let _ = hidden(e).arg("serve").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            }
+            s.lock().unwrap().have[p as usize] = Some(ok);
+        }
+        let mut g = s.lock().unwrap();
+        g.busy = None;
+        g.msg = if errs.is_empty() { "Fertig. Jetzt unter „Anmelden“ einloggen.".into() } else { errs.join("\n") };
+        ctx.request_repaint();
+    });
+}
+
+/// Spawns the CLI hidden, writes the prompt to stdin, feeds each JSON line to `on`.
+fn run_cli(exe: &Path, args: &[String], r: &Req, ctl: &Ctl, mut on: impl FnMut(&Value)) -> Result<(), String> {
+    let mut child = hidden(exe)
+        .args(args)
+        .current_dir(&r.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Start fehlgeschlagen: {e}"))?;
+    *ctl.pid.lock().unwrap() = Some(child.id());
+    let mut si = child.stdin.take().unwrap();
+    let prompt = r.prompt.clone();
+    std::thread::spawn(move || {
+        let _ = si.write_all(prompt.as_bytes());
+    });
+    let mut se = child.stderr.take().unwrap();
+    let err = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = se.read_to_string(&mut s);
+        s
+    });
+    let mut rd = BufReader::new(child.stdout.take().unwrap());
+    let mut buf = Vec::new();
+    while rd.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
+        if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+            on(&v);
+        }
+        buf.clear();
+    }
+    let st = child.wait();
+    *ctl.pid.lock().unwrap() = None;
+    let e = err.join().unwrap_or_default();
+    if ctl.stop.load(SeqCst) || st.map(|s| s.success()).unwrap_or(false) {
+        Ok(())
+    } else if e.trim().is_empty() {
+        Err("Der Prozess wurde mit einem Fehler beendet.".into())
+    } else {
+        Err(trunc(e.trim(), 800))
+    }
+}
+
+// ---------- Claude Code ----------
+
+fn claude(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
+    let exe = find_exe("claude").ok_or("Claude Code ist nicht installiert (npm i -g @anthropic-ai/claude-code).")?;
+    let mode = if r.auto { "auto" } else { "default" };
+    match claude_run(&exe, r, tx, ctl, mode) {
+        // older CLI / plan without auto mode -> fall back to auto-accepting edits
+        Err(e) if r.auto && e.to_lowercase().contains("auto") => claude_run(&exe, r, tx, ctl, "acceptEdits"),
+        x => x,
+    }
+}
+
+fn claude_run(exe: &Path, r: &Req, tx: &Tx, ctl: &Ctl, mode: &str) -> Result<(), String> {
+    let mut a: Vec<String> =
+        ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", mode].map(String::from).into();
+    if !r.model.is_empty() {
+        a.extend(["--model".into(), r.model.clone()]);
+    }
+    if let Some(s) = &r.session {
+        a.extend(["--resume".into(), s.clone()]);
+    }
+    let mut fail = None;
+    run_cli(exe, &a, r, ctl, |v| match v["type"].as_str().unwrap_or("") {
+        "system" => {
+            if let Some(s) = v["session_id"].as_str() {
+                tx.send(Ev::Session(s.into()));
+            }
+        }
+        "assistant" => {
+            for c in v["message"]["content"].as_array().into_iter().flatten() {
+                match c["type"].as_str() {
+                    Some("text") => tx.send(Ev::Text(c["text"].as_str().unwrap_or("").into(), true)),
+                    Some("tool_use") => {
+                        let i = &c["input"];
+                        let d = ["command", "file_path", "pattern", "url", "description"]
+                            .iter()
+                            .find_map(|k| i[*k].as_str())
+                            .unwrap_or("");
+                        tx.send(Ev::Tool(format!("{} {}", c["name"].as_str().unwrap_or("Tool"), trunc(d, 140))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "result" => {
+            let u = &v["usage"];
+            tx.send(Ev::Usage(Usage {
+                requests: 1,
+                input: n(u, "input_tokens") + n(u, "cache_creation_input_tokens"),
+                output: n(u, "output_tokens"),
+                cached: n(u, "cache_read_input_tokens"),
+                cost: v["total_cost_usd"].as_f64().unwrap_or(0.0),
+            }));
+            if v["is_error"].as_bool() == Some(true) {
+                fail = Some(v["result"].as_str().unwrap_or("Fehler").to_string());
+            }
+        }
+        t if t.contains("rate_limit") => {
+            let mut out = vec![];
+            claude_windows(&v["rate_limit_info"], "", &mut out);
+            if !out.is_empty() {
+                tx.send(Ev::Limits(out));
+            }
+        }
+        _ => {}
+    })?;
+    fail.map_or(Ok(()), Err)
+}
+
+pub const LIMIT_5H: &str = "5-Stunden-Limit";
+pub const LIMIT_WEEK: &str = "Wochenlimit";
+
+/// Walks Claude's rate_limit_info and picks out the 5-hour and weekly windows.
+/// Field names vary between CLI versions, so objects are matched by their key path.
+fn claude_windows(v: &Value, path: &str, out: &mut Vec<Limit>) {
+    let Some(obj) = v.as_object() else { return };
+    let kind = format!("{path} {}", v["rateLimitType"].as_str().unwrap_or("")).to_lowercase();
+    let label = if kind.contains("five_hour") || kind.contains("session") || kind.contains("5h") {
+        Some(LIMIT_5H)
+    } else if (kind.contains("seven_day") || kind.contains("week"))
+        && !["opus", "sonnet", "overage"].iter().any(|k| kind.contains(k))
+    {
+        Some(LIMIT_WEEK)
+    } else {
+        None
+    };
+    let util = v["utilization"].as_f64();
+    if let Some(label) = label.filter(|_| util.is_some() || v["resetsAt"].is_u64()) {
+        let new = Limit {
+            label: label.into(),
+            pct: util.map(|u| (u * 100.0) as f32),
+            reset: v["resetsAt"].as_u64(),
+            status: v["status"].as_str().unwrap_or("").into(),
+        };
+        // the top-level entry often has no utilization; the one in unifiedWindows does
+        match out.iter_mut().find(|l| l.label == label) {
+            None => out.push(new),
+            Some(old) if old.pct.is_none() && new.pct.is_some() => *old = new,
+            _ => {}
+        }
+    }
+    for (k, c) in obj {
+        if c.is_object() {
+            claude_windows(c, &format!("{path} {k}"), out);
+        }
+    }
+}
+
+// ---------- Codex ----------
+
+fn codex(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
+    let exe = find_exe("codex").ok_or("Codex ist nicht installiert (npm i -g @openai/codex).")?;
+    let mut a: Vec<String> = vec!["exec".into(), "--json".into(), "--skip-git-repo-check".into()];
+    if r.auto {
+        a.push("--full-auto".into());
+    } else {
+        a.extend(["--sandbox".into(), "read-only".into()]);
+    }
+    if !r.model.is_empty() {
+        a.extend(["-m".into(), r.model.clone()]);
+    }
+    if let Some(s) = &r.session {
+        a.extend(["resume".into(), s.clone()]);
+    }
+    a.push("-".into());
+    let mut fail = None;
+    let res = run_cli(&exe, &a, r, ctl, |v| match v["type"].as_str().unwrap_or("") {
+        "thread.started" => {
+            if let Some(s) = v["thread_id"].as_str() {
+                tx.send(Ev::Session(s.into()));
+            }
+        }
+        "item.completed" => {
+            let i = &v["item"];
+            match i["type"].as_str().unwrap_or("") {
+                "agent_message" => tx.send(Ev::Text(i["text"].as_str().unwrap_or("").into(), true)),
+                "command_execution" => tx.send(Ev::Tool(format!("$ {}", trunc(i["command"].as_str().unwrap_or(""), 140)))),
+                "file_change" => {
+                    let f: Vec<&str> =
+                        i["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).collect();
+                    tx.send(Ev::Tool(format!("Geändert: {}", f.join(", "))));
+                }
+                _ => {}
+            }
+        }
+        "turn.completed" => {
+            let u = &v["usage"];
+            tx.send(Ev::Usage(Usage {
+                requests: 1,
+                input: n(u, "input_tokens"),
+                output: n(u, "output_tokens"),
+                cached: n(u, "cached_input_tokens"),
+                cost: 0.0,
+            }));
+        }
+        "turn.failed" => fail = v["error"]["message"].as_str().map(String::from),
+        "error" => fail = v["message"].as_str().map(String::from),
+        _ => {}
+    });
+    let l = codex_limits();
+    if !l.is_empty() {
+        tx.send(Ev::Limits(l));
+    }
+    res?;
+    fail.map_or(Ok(()), Err)
+}
+
+/// Reads the plan limits Codex writes into its newest session log.
+fn codex_limits() -> Vec<Limit> {
+    let mut dir = home().join(".codex").join("sessions");
+    for _ in 0..3 {
+        let Some(d) = std::fs::read_dir(&dir).ok().and_then(|rd| {
+            rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()).max()
+        }) else {
+            return vec![];
+        };
+        dir = d;
+    }
+    let newest = std::fs::read_dir(&dir).ok().and_then(|rd| {
+        rd.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).max().map(|x| x.1)
+    });
+    let Some(text) = newest.and_then(|p| std::fs::read_to_string(p).ok()) else { return vec![] };
+    let Some(v) = text
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"rate_limits\""))
+        .find_map(|l| serde_json::from_str::<Value>(l).ok())
+    else {
+        return vec![];
+    };
+    let rl = &v["payload"]["rate_limits"];
+    ["primary", "secondary"]
+        .iter()
+        .filter(|k| rl[**k].is_object())
+        .map(|k| {
+            let x = &rl[*k];
+            let w = x["window_minutes"].as_u64().unwrap_or(0);
+            Limit {
+                label: match w {
+                    0..=300 => "5-Stunden-Limit".into(),
+                    10080.. => "Wochenlimit".into(),
+                    _ => format!("{}h-Limit", w / 60),
+                },
+                pct: x["used_percent"].as_f64().map(|p| p as f32),
+                reset: x["resets_at"].as_u64().or(x["resets_in_seconds"].as_u64().map(|s| now() + s)),
+                status: String::new(),
+            }
+        })
+        .collect()
+}
+
+// ---------- Ollama ----------
+
+pub fn ollama_models(url: &str) -> Option<Vec<String>> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+    let v: Value = agent.get(&format!("{}/api/tags", url.trim_end_matches('/'))).call().ok()?.into_json().ok()?;
+    Some(v["models"].as_array()?.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect())
+}
+
+fn ollama(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
+    if r.model.is_empty() {
+        return Err("Bitte zuerst ein lokales Modell auswählen.".into());
+    }
+    let mut msgs = vec![];
+    if r.auto {
+        msgs.push(json!({"role": "system", "content": format!(
+            "You can run PowerShell commands on the user's Windows PC (working folder: {}). \
+             To run one, reply with exactly one block:\n```run\n<command>\n```\n\
+             You will then get its output. Only do this when it helps; otherwise answer normally. \
+             Answer in the user's language.", r.dir)}));
+    }
+    for (u, t) in &r.history {
+        msgs.push(json!({"role": if *u {"user"} else {"assistant"}, "content": t}));
+    }
+    msgs.push(json!({"role": "user", "content": r.prompt}));
+
+    for _ in 0..8 {
+        let full = ollama_step(r, &msgs, tx, ctl)?;
+        if ctl.stop.load(SeqCst) {
+            break;
+        }
+        let cmd = if r.auto { extract_run(&full) } else { None };
+        msgs.push(json!({"role": "assistant", "content": full}));
+        let Some(cmd) = cmd else { break };
+        tx.send(Ev::Tool(format!("$ {}", trunc(&cmd, 140))));
+        let out = shell(&cmd, &r.dir, ctl);
+        tx.send(Ev::Tool(trunc(out.trim(), 500)));
+        msgs.push(json!({"role": "user", "content": format!("Output:\n{}", trunc(&out, 4000))}));
+    }
+    Ok(())
+}
+
+fn ollama_step(r: &Req, msgs: &[Value], tx: &Tx, ctl: &Ctl) -> Result<String, String> {
+    let resp = ureq::post(&format!("{}/api/chat", r.ollama.trim_end_matches('/')))
+        .send_json(json!({"model": r.model, "messages": msgs, "stream": true}))
+        .map_err(|e| match e {
+            ureq::Error::Status(_, r) => r.into_string().unwrap_or_default(),
+            _ => "Ollama läuft nicht. Starte Ollama und versuche es erneut.".into(),
+        })?;
+    let mut full = String::new();
+    for line in BufReader::new(resp.into_reader()).lines() {
+        if ctl.stop.load(SeqCst) {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line.map_err(|e| e.to_string())?) else { continue };
+        if let Some(t) = v["message"]["content"].as_str().filter(|t| !t.is_empty()) {
+            full.push_str(t);
+            tx.send(Ev::Text(t.into(), false));
+        }
+        if v["done"].as_bool() == Some(true) {
+            tx.send(Ev::Usage(Usage {
+                requests: 1,
+                input: n(&v, "prompt_eval_count"),
+                output: n(&v, "eval_count"),
+                ..Default::default()
+            }));
+        }
+    }
+    Ok(full)
+}
+
+fn extract_run(s: &str) -> Option<String> {
+    let start = s.find("```run")?;
+    let body = &s[start + 6..];
+    let body = &body[body.find('\n')? + 1..];
+    let cmd = body[..body.find("```")?].trim();
+    (!cmd.is_empty()).then(|| cmd.to_string())
+}
+
+fn shell(cmd: &str, dir: &str, ctl: &Ctl) -> String {
+    let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
+    let child = hidden("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &full])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let Ok(child) = child else { return "Befehl konnte nicht gestartet werden.".into() };
+    *ctl.pid.lock().unwrap() = Some(child.id());
+    let out = child.wait_with_output();
+    *ctl.pid.lock().unwrap() = None;
+    match out {
+        Ok(o) => {
+            let s = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+            if s.trim().is_empty() { "(keine Ausgabe)".into() } else { s }
+        }
+        Err(e) => e.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn claude_limits_from_real_event() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"status":"allowed","resetsAt":1796949600,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.2,"resetsAt":1796949600,"status":"allowed"},"seven_day":{"utilization":0.15,"resetsAt":1797472800,"status":"allowed"}}}"#).unwrap();
+        let mut out = vec![];
+        super::claude_windows(&v, "", &mut out);
+        let get = |n: &str| out.iter().find(|l| l.label == n).and_then(|l| l.pct).map(|p| p.round());
+        assert_eq!(get(super::LIMIT_5H), Some(20.0));
+        assert_eq!(get(super::LIMIT_WEEK), Some(15.0));
+    }
+}
