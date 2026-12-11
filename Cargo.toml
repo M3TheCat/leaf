@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Windows desktop app for Claude Code, Codex and local Ollama models"
 readme = "README.md"
+license = "MIT"
 keywords = ["claude", "codex", "ollama", "llm", "egui"]
 publish = false
 

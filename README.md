@@ -97,3 +97,7 @@ Developer switches:
 | `src/main.rs` | UI: sidebar, chat view, Markdown renderer, composer, settings |
 | `src/backend.rs` | Runs the CLIs and Ollama, parses their streams, installer, notifications |
 | `src/store.rs` | Saved data: chats, settings, usage |
+
+## License
+
+[MIT](LICENSE)
