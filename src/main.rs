@@ -1932,6 +1932,42 @@ fn tok(n: u64) -> String {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    // test switch: --ask <model> <prompt> [num_gpu] runs one Ollama chat through the normal
+    // backend and prints the answer plus the real GPU/RAM split afterwards
+    if args.get(1).map(String::as_str) == Some("--ask") {
+        let model = args.get(2).cloned().unwrap_or_default();
+        let num_gpu = args.get(4).and_then(|n| n.parse().ok());
+        let url = backend::OLLAMA_DEFAULT.to_string();
+        backend::ollama_unload(&url, &model);
+        let req = Req {
+            provider: Provider::Ollama,
+            model: model.clone(),
+            prompt: args.get(3).cloned().unwrap_or_default(),
+            dir: ".".into(),
+            session: None,
+            auto: false,
+            history: vec![],
+            ollama: url.clone(),
+            files: vec![],
+            num_gpu,
+        };
+        let job = backend::start(req, egui::Context::default());
+        let mut text = String::new();
+        for ev in job.rx.iter() {
+            match ev {
+                Ev::Text(t, _) => text += &t,
+                Ev::Usage(u) => println!("[usage] {} ein, {} aus", u.input, u.output),
+                Ev::Error(e) => println!("[fehler] {e}"),
+                Ev::Done => break,
+                _ => {}
+            }
+        }
+        println!("[antwort] {}", text.trim().replace('\n', " "));
+        for (n, size, vram) in backend::ollama_ps(&url) {
+            println!("[geladen] {n}: {size} MB gesamt, {vram} MB GPU, {} MB RAM", size - vram);
+        }
+        return Ok(());
+    }
     // test switch: download a model without a window, printing progress
     if args.get(1).map(String::as_str) == Some("--pull") {
         let name = args.get(2).cloned().unwrap_or_default();

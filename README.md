@@ -78,6 +78,7 @@ Developer switches:
 |---|---|
 | `leaf.exe --tab 3` | Opens the settings on the given page (3 = local models) |
 | `leaf.exe --pull <model>` | Downloads a model without a window, printing progress (works in debug builds, which have a console) |
+| `leaf.exe --ask <model> "<prompt>" [gpu-layers]` | Runs one Ollama chat through the normal backend and prints the answer and the real GPU/RAM split (debug builds) |
 | `cargo test` | Unit tests (rate-limit parsing, base64, placement plan) |
 
 ## How it works
