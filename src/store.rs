@@ -164,6 +164,8 @@ pub struct Data {
     pub show_tools: bool,
     pub ollama_url: String,
     pub notify: bool,
+    /// Ollama GPU layers per model; missing = automatic, 0 = CPU only.
+    pub gpu_layers: std::collections::HashMap<String, i64>,
 }
 
 impl Default for Data {
@@ -171,6 +173,7 @@ impl Default for Data {
         Data {
             follow_system: false,
             notify: true,
+            gpu_layers: Default::default(),
             zoom: 1.0,
             enter_send: true,
             show_tools: true,

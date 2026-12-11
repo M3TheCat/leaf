@@ -2,6 +2,10 @@
 name = "leaf"
 version = "0.1.0"
 edition = "2021"
+description = "Windows desktop app for Claude Code, Codex and local Ollama models"
+readme = "README.md"
+keywords = ["claude", "codex", "ollama", "llm", "egui"]
+publish = false
 
 [dependencies]
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }

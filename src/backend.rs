@@ -56,6 +56,7 @@ pub struct Req {
     pub history: Vec<(bool, String)>, // (is_user, text), used by Ollama
     pub ollama: String, // Ollama server URL
     pub files: Vec<String>, // attached files
+    pub num_gpu: Option<i64>, // Ollama: layers on the GPU (None = Ollama decides, 0 = CPU only)
 }
 
 pub fn is_image(path: &str) -> bool {
@@ -574,6 +575,7 @@ fn ollama(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
     if r.model.is_empty() {
         return Err("Bitte zuerst ein lokales Modell auswählen.".into());
     }
+    ensure_ollama(&r.ollama);
     let mut msgs = vec![];
     if r.auto {
         msgs.push(json!({"role": "system", "content": format!(
@@ -622,7 +624,13 @@ fn ollama(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
 
 fn ollama_step(r: &Req, msgs: &[Value], tx: &Tx, ctl: &Ctl) -> Result<String, String> {
     let resp = ureq::post(&format!("{}/api/chat", r.ollama.trim_end_matches('/')))
-        .send_json(json!({"model": r.model, "messages": msgs, "stream": true}))
+        .send_json({
+            let mut b = json!({"model": r.model, "messages": msgs, "stream": true});
+            if let Some(n) = r.num_gpu {
+                b["options"] = json!({"num_gpu": n});
+            }
+            b
+        })
         .map_err(|e| match e {
             ureq::Error::Status(_, r) => r.into_string().unwrap_or_default(),
             _ => "Ollama läuft nicht. Starte Ollama und versuche es erneut.".into(),
@@ -647,6 +655,227 @@ fn ollama_step(r: &Req, msgs: &[Value], tx: &Tx, ctl: &Ctl) -> Result<String, St
         }
     }
     Ok(full)
+}
+
+// ---------- local models: hardware, catalogue, download, placement ----------
+
+#[derive(Clone, Default, Debug)]
+pub struct Hw {
+    pub gpu: String,     // empty = no NVIDIA GPU found
+    pub vram_total: u64, // MB
+    pub vram_used: u64,  // MB
+    pub ram_total: u64,  // MB
+    pub ram_free: u64,   // MB
+}
+
+#[repr(C)]
+struct MemStatus {
+    len: u32,
+    load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page: u64,
+    avail_page: u64,
+    total_virt: u64,
+    avail_virt: u64,
+    avail_ext: u64,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+}
+
+pub fn hardware() -> Hw {
+    let mut hw = Hw::default();
+    let mut m = MemStatus { len: std::mem::size_of::<MemStatus>() as u32, load: 0, total_phys: 0, avail_phys: 0, total_page: 0, avail_page: 0, total_virt: 0, avail_virt: 0, avail_ext: 0 };
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+        hw.ram_total = m.total_phys >> 20;
+        hw.ram_free = m.avail_phys >> 20;
+    }
+    if let Ok(o) = hidden("nvidia-smi").args(["--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"]).output() {
+        if let Some(l) = String::from_utf8_lossy(&o.stdout).lines().next() {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            if f.len() == 3 {
+                hw.gpu = f[0].into();
+                hw.vram_total = f[1].parse().unwrap_or(0);
+                hw.vram_used = f[2].parse().unwrap_or(0);
+            }
+        }
+    }
+    hw
+}
+
+/// One entry of the built-in model catalogue (size = download size of the default Q4 quant, in MB).
+pub struct CatModel {
+    pub tag: &'static str,
+    pub family: &'static str,
+    pub desc: &'static str,
+    pub size: u64,
+}
+
+pub const CATALOG: &[CatModel] = &[
+    CatModel { tag: "qwen4", family: "Qwen 4", desc: "Neuestes Qwen: 35B MoE (3B aktiv), Bilder, Werkzeuge, 1M Kontext. Läuft auch mit großem RAM-Anteil flott", size: 37000 },
+    CatModel { tag: "qwen3.8:27b", family: "Qwen 3.8", desc: "27B, Bilder + Werkzeuge, 256K Kontext, sehr stark", size: 18000 },
+    CatModel { tag: "qwen3:4b", family: "Qwen 3", desc: "Klein und schnell, gut für einfache Fragen", size: 2600 },
+    CatModel { tag: "qwen3:8b", family: "Qwen 3", desc: "Allrounder, denkt bei Bedarf nach", size: 5200 },
+    CatModel { tag: "qwen3:14b", family: "Qwen 3", desc: "Deutlich klüger, braucht ~10 GB", size: 9300 },
+    CatModel { tag: "qwen3:30b", family: "Qwen 3", desc: "MoE: groß, aber schnell auch mit RAM-Anteil", size: 19000 },
+    CatModel { tag: "qwen3:32b", family: "Qwen 3", desc: "Stärkstes Qwen 3, langsam ohne große GPU", size: 20000 },
+    CatModel { tag: "qwen2.5-coder:7b", family: "Qwen Coder", desc: "Programmieren, schnell", size: 4700 },
+    CatModel { tag: "qwen2.5-coder:14b", family: "Qwen Coder", desc: "Programmieren, besser", size: 9000 },
+    CatModel { tag: "qwen2.5-coder:32b", family: "Qwen Coder", desc: "Programmieren, beste Qualität", size: 20000 },
+    CatModel { tag: "qwen2.5vl:7b", family: "Qwen Vision", desc: "Versteht Bilder (Anhänge)", size: 6000 },
+    CatModel { tag: "gemma3:4b", family: "Gemma 3", desc: "Google, klein, versteht Bilder", size: 3300 },
+    CatModel { tag: "gemma3:12b", family: "Gemma 3", desc: "Google, gutes Deutsch, versteht Bilder", size: 8100 },
+    CatModel { tag: "gemma3:27b", family: "Gemma 3", desc: "Google, groß, versteht Bilder", size: 17000 },
+    CatModel { tag: "llama3.2:3b", family: "Llama", desc: "Meta, sehr klein", size: 2000 },
+    CatModel { tag: "llama3.1:8b", family: "Llama", desc: "Meta, solider Allrounder", size: 4900 },
+    CatModel { tag: "deepseek-r1:8b", family: "DeepSeek R1", desc: "Denkt lange nach (Reasoning)", size: 5200 },
+    CatModel { tag: "deepseek-r1:14b", family: "DeepSeek R1", desc: "Reasoning, stärker", size: 9000 },
+    CatModel { tag: "gpt-oss:20b", family: "GPT-OSS", desc: "OpenAI open weights, MoE", size: 14000 },
+    CatModel { tag: "mistral-small3.2:24b", family: "Mistral", desc: "Mistral Small, Bilder + Werkzeuge", size: 15000 },
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Fit {
+    Now,       // fits with the memory that is free right now
+    FreeRam,   // fits if other programs release RAM
+    TooBig,    // more than GPU + total RAM
+}
+
+/// How a model of `size` MB would be placed: (MB on GPU, MB in RAM, fit).
+/// Like Ollama: weights + ~5 % + 800 MB for context/KV cache, GPU first, rest in RAM.
+pub fn plan(size: u64, hw: &Hw) -> (u64, u64, Fit) {
+    let need = size + size * 5 / 100 + 800;
+    let vram = hw.vram_total.saturating_sub(hw.vram_used).saturating_sub(400);
+    let gpu = need.min(vram);
+    let ram = need - gpu;
+    let fit = if ram <= hw.ram_free.saturating_sub(1500) {
+        Fit::Now
+    } else if ram + 2500 <= hw.ram_total {
+        Fit::FreeRam
+    } else {
+        Fit::TooBig
+    };
+    (gpu, ram, fit)
+}
+
+#[derive(Clone, Default)]
+pub struct Pull {
+    pub status: String,
+    pub done: u64,
+    pub total: u64,
+    pub finished: bool,
+    pub error: Option<String>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Downloads a model through Ollama's /api/pull, reporting progress into `state`.
+pub fn ollama_pull(url: String, name: String, state: Arc<Mutex<std::collections::HashMap<String, Pull>>>, ctx: egui::Context) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.lock().unwrap().insert(name.clone(), Pull { status: "Starte …".into(), cancel: cancel.clone(), ..Default::default() });
+    std::thread::spawn(move || {
+        let set = |f: &dyn Fn(&mut Pull)| {
+            if let Some(p) = state.lock().unwrap().get_mut(&name) {
+                f(p);
+            }
+            ctx.request_repaint();
+        };
+        ensure_ollama(&url);
+        let res = ureq::post(&format!("{}/api/pull", url.trim_end_matches('/'))).send_json(json!({"model": name, "stream": true}));
+        let resp = match res {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => {
+                let e = r.into_string().unwrap_or_default();
+                return set(&|p| p.error = Some(trunc(&e, 200)));
+            }
+            Err(_) => return set(&|p| p.error = Some("Ollama läuft nicht.".into())),
+        };
+        for line in BufReader::new(resp.into_reader()).lines() {
+            if cancel.load(SeqCst) {
+                return set(&|p| p.error = Some("Abgebrochen".into()));
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line.unwrap_or_default()) else { continue };
+            if let Some(e) = v["error"].as_str() {
+                let e = e.to_string();
+                return set(&|p| p.error = Some(e.clone()));
+            }
+            let st = v["status"].as_str().unwrap_or("").to_string();
+            let (done, total) = (n(&v, "completed"), n(&v, "total"));
+            set(&|p| {
+                p.status = st.clone();
+                if total > 0 {
+                    p.done = done;
+                    p.total = total;
+                }
+            });
+            if st == "success" {
+                return set(&|p| p.finished = true);
+            }
+        }
+        set(&|p| p.finished = true);
+    });
+}
+
+pub fn ollama_delete(url: &str, name: &str) -> Result<(), String> {
+    ureq::request("DELETE", &format!("{}/api/delete", url.trim_end_matches('/')))
+        .send_json(json!({"model": name}))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Starts `ollama serve` hidden when the local server does not answer. Returns true if it is up.
+pub fn ensure_ollama(url: &str) -> bool {
+    if ollama_models(url).is_some() {
+        return true;
+    }
+    let local = url.contains("127.0.0.1") || url.contains("localhost");
+    let Some(exe) = find_exe("ollama").filter(|_| local) else { return false };
+    let _ = hidden(exe).arg("serve").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(500));
+        if ollama_models(url).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Installed models with their size in MB.
+pub fn ollama_tags(url: &str) -> Option<Vec<(String, u64)>> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+    let v: Value = agent.get(&format!("{}/api/tags", url.trim_end_matches('/'))).call().ok()?.into_json().ok()?;
+    Some(v["models"].as_array()?.iter().filter_map(|m| Some((m["name"].as_str()?.to_string(), n(m, "size") >> 20))).collect())
+}
+
+/// Loaded models: (name, total MB, MB in VRAM).
+pub fn ollama_ps(url: &str) -> Vec<(String, u64, u64)> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+    let Some(v) = agent.get(&format!("{}/api/ps", url.trim_end_matches('/'))).call().ok().and_then(|r| r.into_json::<Value>().ok()) else {
+        return vec![];
+    };
+    v["models"].as_array().into_iter().flatten().filter_map(|m| Some((m["name"].as_str()?.to_string(), n(m, "size") >> 20, n(m, "size_vram") >> 20))).collect()
+}
+
+/// Number of transformer layers (for the GPU layer slider).
+pub fn ollama_layers(url: &str, name: &str) -> Option<u32> {
+    let v: Value = ureq::post(&format!("{}/api/show", url.trim_end_matches('/'))).send_json(json!({"model": name})).ok()?.into_json().ok()?;
+    v["model_info"].as_object()?.iter().find(|(k, _)| k.ends_with(".block_count")).and_then(|(_, v)| v.as_u64()).map(|b| b as u32 + 1)
+}
+
+/// Unloads a model so the next request loads it with new placement settings.
+pub fn ollama_unload(url: &str, name: &str) {
+    let _ = ureq::post(&format!("{}/api/generate", url.trim_end_matches('/'))).send_json(json!({"model": name, "keep_alive": 0}));
+}
+
+/// Loads a model right away (empty prompt) so its real GPU/RAM split shows up in /api/ps.
+pub fn ollama_load(url: &str, name: &str, num_gpu: Option<i64>) {
+    let mut b = json!({"model": name, "keep_alive": "10m"});
+    if let Some(n) = num_gpu {
+        b["options"] = json!({"num_gpu": n});
+    }
+    let _ = ureq::post(&format!("{}/api/generate", url.trim_end_matches('/'))).send_json(b);
 }
 
 fn extract_run(s: &str) -> Option<String> {
@@ -681,6 +910,19 @@ fn shell(cmd: &str, dir: &str, ctl: &Ctl) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placement_plan() {
+        let hw = super::Hw { gpu: "x".into(), vram_total: 12288, vram_used: 1000, ram_total: 32000, ram_free: 20000 };
+        use super::Fit;
+        let (g, r, f) = super::plan(5200, &hw);
+        assert!(f == Fit::Now && r == 0 && g > 5200);
+        let (g, r, f) = super::plan(20000, &hw);
+        assert!(f == Fit::Now && r > 0 && g == 12288 - 1000 - 400);
+        // qwen4 (37 GB) with 20 GB free RAM: needs more free RAM, but fits into 32 GB + 12 GB VRAM
+        assert_eq!(super::plan(37000, &hw).2, Fit::FreeRam);
+        assert_eq!(super::plan(60000, &hw).2, Fit::TooBig);
+    }
+
     #[test]
     fn base64() {
         assert_eq!(super::b64(b"Ma"), "TWE=");

@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod backend;
 mod store;
 
@@ -99,6 +99,13 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     });
 }
 
+#[derive(Default)]
+struct Local {
+    tags: Option<Vec<(String, u64)>>, // installed (name, MB); None = Ollama not reachable
+    ps: Vec<(String, u64, u64)>,      // loaded (name, MB, MB on GPU)
+    layers: HashMap<String, u32>,
+}
+
 struct App {
     d: Data,
     cur: u64, // selected chat id, 0 = new chat
@@ -107,7 +114,13 @@ struct App {
     unread: HashSet<u64>,
     attach: Vec<String>,
     editing: Option<(u64, usize)>,
-    v_was_down: bool, // (chat, message index) being edited
+    v_was_down: bool,
+    hw: Arc<Mutex<Option<backend::Hw>>>,
+    local: Arc<Mutex<Local>>,
+    pulls: Arc<Mutex<HashMap<String, backend::Pull>>>,
+    custom: String,
+    local_at: f64,
+    confirm_del: Option<String>, // (chat, message index) being edited
     search: String,
     models: Arc<Mutex<Option<Vec<String>>>>,
     settings_open: bool,
@@ -147,7 +160,13 @@ impl App {
         cc.egui_ctx.set_fonts(f);
         let d = Data::load();
         let cur = d.chats.first().map_or(0, |c| c.id);
-        let app = App { d, cur, input: String::new(), jobs: HashMap::new(), unread: HashSet::new(), attach: vec![], editing: None, search: String::new(), v_was_down: false, models: Default::default(), settings_open: false, tab: 0, confirm_clear: false, dark: false, themed: None, focused: false, setup: Default::default(), was_busy: false };
+        let app = App { d, cur, input: String::new(), jobs: HashMap::new(), unread: HashSet::new(), attach: vec![], editing: None, search: String::new(), v_was_down: false, hw: Default::default(), local: Default::default(), pulls: Default::default(), custom: String::new(), local_at: -100.0, confirm_del: None, models: Default::default(), settings_open: false, tab: 0, confirm_clear: false, dark: false, themed: None, focused: false, setup: Default::default(), was_busy: false };
+        let mut app = app;
+        // test switch: --tab N opens the settings on page N
+        if let Some(t) = std::env::args().skip_while(|a| a != "--tab").nth(1).and_then(|t| t.parse().ok()) {
+            app.settings_open = true;
+            app.tab = t;
+        }
         app.refresh_models(&cc.egui_ctx);
         backend::check(app.setup.clone(), cc.egui_ctx.clone());
         app
@@ -158,7 +177,34 @@ impl App {
         let url = self.d.ollama_url.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            backend::ensure_ollama(&url);
             *m.lock().unwrap() = backend::ollama_models(&url);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Reads hardware, installed and loaded models in the background.
+    fn refresh_local(&mut self, ctx: &egui::Context) {
+        self.local_at = ctx.input(|i| i.time);
+        let (hw, local, url, ctx) = (self.hw.clone(), self.local.clone(), self.d.ollama_url.clone(), ctx.clone());
+        let models = self.models.clone();
+        std::thread::spawn(move || {
+            *hw.lock().unwrap() = Some(backend::hardware());
+            backend::ensure_ollama(&url);
+            let tags = backend::ollama_tags(&url);
+            let ps = backend::ollama_ps(&url);
+            let known: Vec<String> = local.lock().unwrap().layers.keys().cloned().collect();
+            let mut layers = HashMap::new();
+            for (n, _) in tags.iter().flatten().filter(|(n, _)| !known.contains(n)) {
+                if let Some(l) = backend::ollama_layers(&url, n) {
+                    layers.insert(n.clone(), l);
+                }
+            }
+            *models.lock().unwrap() = tags.as_ref().map(|t| t.iter().map(|x| x.0.clone()).collect());
+            let mut g = local.lock().unwrap();
+            g.tags = tags;
+            g.ps = ps;
+            g.layers.extend(layers);
             ctx.request_repaint();
         });
     }
@@ -258,6 +304,7 @@ impl App {
             auto: self.d.auto,
             history,
             ollama: self.d.ollama_url.clone(),
+            num_gpu: if c.model.p == Provider::Ollama { self.d.gpu_layers.get(&c.model.m).copied() } else { None },
             files,
         };
         self.jobs.insert(c.id, backend::start(req, ctx.clone()));
@@ -638,15 +685,21 @@ impl App {
                         }
                     }
                     Some(_) => {
-                        ui.label(RichText::new("Keine Modelle – ollama pull <name>").small().color(p.weak));
+                        ui.label(RichText::new("Noch keine Modelle installiert").small().color(p.weak));
                     }
                     None => {
                         ui.label(RichText::new("Ollama nicht erreichbar").small().color(p.weak));
                     }
                 }
-                if ui.small_button("↻ Aktualisieren").clicked() {
-                    self.refresh_models(ui.ctx());
-                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("↻ Aktualisieren").clicked() {
+                        self.refresh_models(ui.ctx());
+                    }
+                    if ui.small_button("⬇ Modelle verwalten …").clicked() {
+                        self.settings_open = true;
+                        self.tab = 3;
+                    }
+                });
             });
         if let Some(m) = pick {
             self.set_model(m);
@@ -763,7 +816,7 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(150.0);
-                    for (i, t) in ["Allgemein", "Darstellung", "Konten", "Usage"].into_iter().enumerate() {
+                    for (i, t) in ["Allgemein", "Darstellung", "Konten", "Lokale Modelle", "Usage"].into_iter().enumerate() {
                         if row(ui, p, t, self.tab == i).clicked() {
                             self.tab = i;
                             self.confirm_clear = false;
@@ -777,6 +830,7 @@ impl App {
                         0 => self.tab_general(ui, p),
                         1 => self.tab_look(ui, p),
                         2 => self.tab_accounts(ui, p),
+                        3 => self.tab_local(ui, p),
                         _ => self.tab_usage(ui, p),
                     });
                 });
@@ -906,6 +960,271 @@ impl App {
         }
     }
 
+    fn tab_local(&mut self, ui: &mut egui::Ui, p: Pal) {
+        head(ui, "Lokale Modelle");
+        let now = ui.input(|i| i.time);
+        // refresh every 3 s while this page is open (loaded models, VRAM use, finished downloads)
+        if now - self.local_at > 3.0 {
+            self.refresh_local(ui.ctx());
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        let hw = self.hw.lock().unwrap().clone().unwrap_or_default();
+        let (tags, ps, layers) = {
+            let l = self.local.lock().unwrap();
+            (l.tags.clone(), l.ps.clone(), l.layers.clone())
+        };
+        let url = self.d.ollama_url.clone();
+        let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+        let (green, yellow) = if self.dark { (hex(0x4ade80), hex(0xfacc15)) } else { (hex(0x15803d), hex(0xa16207)) };
+
+        // --- hardware ---
+        card(ui, p, |ui| {
+            if hw.gpu.is_empty() {
+                ui.label(RichText::new("Keine NVIDIA-GPU gefunden – Modelle laufen im Arbeitsspeicher (CPU).").size(13.0));
+            } else {
+                ui.label(RichText::new(format!("🎮  {}", hw.gpu)).size(13.0).strong());
+                mem_bar(ui, p, "Grafikspeicher (VRAM)", hw.vram_used, hw.vram_total, LEAF);
+            }
+            mem_bar(ui, p, "Arbeitsspeicher (RAM)", hw.ram_total.saturating_sub(hw.ram_free), hw.ram_total, p.weak);
+            ui.label(
+                RichText::new("Wie bei Magnitude: Was in den Grafikspeicher passt, läuft dort (schnell), der Rest im RAM (langsamer). Pro Modell einstellbar.")
+                    .small()
+                    .color(p.weak),
+            );
+        });
+        ui.add_space(10.0);
+
+        let Some(tags) = tags else {
+            ui.label(RichText::new("Ollama ist nicht erreichbar. Unter „Konten“ installieren oder Ollama starten.").color(p.err));
+            return;
+        };
+
+        // --- loaded right now ---
+        if !ps.is_empty() {
+            ui.label(RichText::new("Gerade geladen").size(14.0).strong());
+            for (name, size, vram) in &ps {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).size(13.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Entladen").clicked() {
+                            let (u, n) = (url.clone(), name.clone());
+                            std::thread::spawn(move || backend::ollama_unload(&u, &n));
+                            self.local_at = -100.0;
+                        }
+                    });
+                });
+                split_bar(ui, p, *vram, size.saturating_sub(*vram), &gb);
+            }
+            ui.add_space(10.0);
+        }
+
+        // --- installed ---
+        ui.label(RichText::new("Installiert").size(14.0).strong());
+        if tags.is_empty() {
+            ui.label(RichText::new("Noch keine. Unten eins herunterladen.").small().color(p.weak));
+        }
+        let mut changed: Option<(String, Option<i64>)> = None;
+        let mut del = None;
+        let mut load = None;
+        for (name, size) in &tags {
+            card(ui, p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).size(14.0).strong());
+                    ui.label(RichText::new(gb(*size)).small().color(p.weak));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.confirm_del.as_deref() == Some(name) {
+                            let b = egui::Button::new(RichText::new("Wirklich löschen").size(12.0).color(Color32::WHITE)).fill(p.err);
+                            if ui.add(b).clicked() {
+                                del = Some(name.clone());
+                            }
+                        } else if ui.small_button("Löschen").clicked() {
+                            self.confirm_del = Some(name.clone());
+                        }
+                        if ui.small_button("Laden").on_hover_text("Jetzt in den Speicher laden, um die echte Verteilung zu sehen").clicked() {
+                            load = Some(name.clone());
+                        }
+                    });
+                });
+                let total = layers.get(name).copied().unwrap_or(0);
+                let cur = self.d.gpu_layers.get(name).copied();
+                let sel = match cur {
+                    None => 0,
+                    Some(0) => 2,
+                    Some(n) if total > 0 && n >= total as i64 => 1,
+                    Some(_) => 3,
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Verteilung").size(13.0));
+                    if let Some(i) = seg(ui, p, &["Auto", "Alles GPU", "Nur CPU", "Manuell"], sel) {
+                        let v = match i {
+                            0 => None,
+                            1 => Some(total.max(999) as i64),
+                            2 => Some(0),
+                            _ => Some((total as i64 / 2).max(1)),
+                        };
+                        changed = Some((name.clone(), v));
+                    }
+                });
+                if sel == 3 && total > 0 {
+                    let mut n = cur.unwrap_or(1).clamp(0, total as i64);
+                    let r = ui.add(egui::Slider::new(&mut n, 0..=total as i64).text(format!("von {total} Layern auf der GPU")));
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        changed = Some((name.clone(), Some(n)));
+                    } else if r.changed() {
+                        self.d.gpu_layers.insert(name.clone(), n);
+                    }
+                }
+                // expected split for this setting
+                let (g, r) = match (cur, total) {
+                    (Some(0), _) => (0, *size),
+                    (Some(n), t) if t > 0 && n < t as i64 => {
+                        let g = *size * n as u64 / t as u64;
+                        (g, size - g)
+                    }
+                    (Some(_), _) => (*size, 0),
+                    (None, _) => {
+                        let (g, r, _) = backend::plan(*size, &hw);
+                        let f = *size as f64 / (g + r).max(1) as f64;
+                        ((g as f64 * f) as u64, (r as f64 * f) as u64)
+                    }
+                };
+                let loaded = ps.iter().find(|x| &x.0 == name);
+                let label = if loaded.is_some() { "Geladen" } else { "Erwartet" };
+                ui.label(RichText::new(label).small().color(p.weak));
+                match loaded {
+                    Some((_, sz, vr)) => split_bar(ui, p, *vr, sz.saturating_sub(*vr), &gb),
+                    None => split_bar(ui, p, g, r, &gb),
+                }
+                if cur.is_some_and(|n| n > 0) && hw.gpu.is_empty() {
+                    ui.label(RichText::new("Keine NVIDIA-GPU erkannt – GPU-Einstellung wirkt evtl. nicht.").small().color(yellow));
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some((name, v)) = changed {
+            match v {
+                Some(n) => self.d.gpu_layers.insert(name.clone(), n),
+                None => self.d.gpu_layers.remove(&name),
+            };
+            self.d.save();
+            // reload with the new placement on the next request
+            let u = url.clone();
+            std::thread::spawn(move || backend::ollama_unload(&u, &name));
+            self.local_at = now - 2.0;
+        }
+        if let Some(name) = load {
+            let (u, ng) = (url.clone(), self.d.gpu_layers.get(&name).copied());
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                backend::ollama_load(&u, &name, ng);
+                ctx.request_repaint();
+            });
+            self.local_at = now - 1.0;
+        }
+        if let Some(name) = del {
+            let _ = backend::ollama_delete(&url, &name);
+            self.d.gpu_layers.remove(&name);
+            self.confirm_del = None;
+            self.local.lock().unwrap().tags.as_mut().map(|t| t.retain(|x| x.0 != name));
+            self.refresh_local(ui.ctx());
+        }
+        ui.add_space(10.0);
+
+        // --- catalogue ---
+        ui.label(RichText::new("Modelle herunterladen").size(14.0).strong());
+        ui.label(RichText::new("Größen gelten für die Standard-Version (Q4). Bewertung für deinen PC:").small().color(p.weak));
+        ui.add_space(4.0);
+        // recommended = largest model of each family that fits completely into the GPU
+        let mut best: HashMap<&str, &str> = HashMap::new();
+        for m in backend::CATALOG {
+            let (_, r, _) = backend::plan(m.size, &hw);
+            if r == 0 && !hw.gpu.is_empty() {
+                best.insert(m.family, m.tag);
+            }
+        }
+        let pulls = self.pulls.lock().unwrap().clone();
+        let mut start = None;
+        let mut fam = "";
+        for m in backend::CATALOG {
+            if m.family != fam {
+                fam = m.family;
+                ui.add_space(6.0);
+                ui.label(RichText::new(fam).small().color(p.weak));
+            }
+            let installed = tags.iter().any(|(n, _)| n == m.tag || n == &format!("{}:latest", m.tag));
+            let (g, r, f) = backend::plan(m.size, &hw);
+            let ok = f != backend::Fit::TooBig;
+            let pct = g * 100 / (g + r).max(1);
+            let (fit, col) = if f == backend::Fit::TooBig {
+                ("Zu groß für diesen PC".to_string(), p.err)
+            } else if f == backend::Fit::FreeRam {
+                (format!("{pct} % GPU, Rest RAM – passt nur, wenn du RAM freimachst (andere Programme schließen)"), yellow)
+            } else if r == 0 && !hw.gpu.is_empty() {
+                ("Komplett auf GPU – schnell".to_string(), green)
+            } else if hw.gpu.is_empty() {
+                ("Nur CPU – langsam".to_string(), yellow)
+            } else {
+                (format!("{pct} % GPU, Rest RAM – langsamer"), yellow)
+            };
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 150.0).max(150.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(m.tag).size(13.5).strong());
+                        ui.label(RichText::new(gb(m.size)).small().color(p.weak));
+                        if best.get(m.family) == Some(&m.tag) {
+                            Frame::new().fill(LEAF).corner_radius(6).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
+                                ui.label(RichText::new("Empfohlen").size(11.0).color(Color32::WHITE));
+                            });
+                        }
+                    });
+                    ui.label(RichText::new(m.desc).small().color(p.weak));
+                    ui.label(RichText::new(format!("●  {fit}")).small().color(col));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    pull_control(ui, p, m.tag, installed, pulls.get(m.tag), &mut start, ok);
+                });
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(10.0);
+        ui.label(RichText::new("Anderes Modell").size(14.0).strong());
+        ui.label(RichText::new("Name aus ollama.com/library oder hf.co/<nutzer>/<repo>:<quant>").small().color(p.weak));
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.custom).hint_text("z. B. qwen3:1.7b").desired_width(240.0));
+            let name = self.custom.trim().to_string();
+            if ui.add_enabled(!name.is_empty() && !pulls.get(&name).is_some_and(|x| !x.finished && x.error.is_none()), egui::Button::new("Herunterladen")).clicked() {
+                start = Some(name);
+            }
+        });
+        for (name, st) in &pulls {
+            if backend::CATALOG.iter().any(|m| m.tag == name) {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).size(13.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let inst = tags.iter().any(|(n, _)| n == name);
+                    pull_control(ui, p, name, inst, Some(st), &mut start, true);
+                });
+            });
+        }
+        if let Some(name) = start {
+            backend::ollama_pull(url.clone(), name, self.pulls.clone(), ui.ctx().clone());
+        }
+        // finished downloads: refresh lists once, then forget them
+        let done: Vec<String> = pulls.iter().filter(|(_, s)| s.finished).map(|(n, _)| n.clone()).collect();
+        if !done.is_empty() {
+            let mut g = self.pulls.lock().unwrap();
+            for n in &done {
+                g.remove(n);
+            }
+            drop(g);
+            self.refresh_local(ui.ctx());
+            self.refresh_models(ui.ctx());
+        }
+    }
+
     fn tab_usage(&mut self, ui: &mut egui::Ui, p: Pal) {
         head(ui, "Usage");
         for prov in Provider::ALL {
@@ -932,6 +1251,78 @@ impl App {
         if ui.button("Statistik zurücksetzen").clicked() {
             self.d.usage = Default::default();
             self.d.save();
+        }
+    }
+}
+
+fn card(ui: &mut egui::Ui, p: Pal, f: impl FnOnce(&mut egui::Ui)) {
+    Frame::new().fill(p.bubble).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        f(ui);
+    });
+}
+
+fn mem_bar(ui: &mut egui::Ui, p: Pal, label: &str, used: u64, total: u64, col: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.5));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(format!("{:.1} / {:.1} GB belegt", used as f64 / 1024.0, total as f64 / 1024.0)).size(12.0).color(p.weak));
+        });
+    });
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, p.border);
+    if total > 0 {
+        let mut f = rect;
+        f.set_width(rect.width() * (used as f32 / total as f32).clamp(0.0, 1.0));
+        ui.painter().rect_filled(f, 4.0, col);
+    }
+}
+
+/// Two-colour bar: part on the GPU (green) and part in RAM (grey), with labels.
+fn split_bar(ui: &mut egui::Ui, p: Pal, gpu: u64, ram: u64, gb: &dyn Fn(u64) -> String) {
+    let total = (gpu + ram).max(1);
+    let pct = gpu * 100 / total;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
+    ui.painter().rect_filled(rect, 5.0, p.weak);
+    let mut g = rect;
+    g.set_width(rect.width() * gpu as f32 / total as f32);
+    if gpu > 0 {
+        ui.painter().rect_filled(g, 5.0, LEAF);
+    }
+    let txt = match (gpu, ram) {
+        (_, 0) => format!("100 % GPU · {}", gb(gpu)),
+        (0, _) => format!("100 % RAM (CPU) · {}", gb(ram)),
+        _ => format!("{pct} % GPU ({})  ·  {} % RAM ({})", gb(gpu), 100 - pct, gb(ram)),
+    };
+    ui.label(RichText::new(txt).size(11.5).color(p.weak));
+}
+
+/// Download button, progress bar with cancel, or "installed" mark.
+fn pull_control(ui: &mut egui::Ui, p: Pal, tag: &str, installed: bool, st: Option<&backend::Pull>, start: &mut Option<String>, ok: bool) {
+    match st {
+        Some(s) if s.error.is_none() && !s.finished => {
+            if ui.small_button("✕").on_hover_text("Abbrechen").clicked() {
+                s.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let f = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
+            let txt = if s.total > 0 { format!("{:.0} %", f * 100.0) } else { backend::trunc(&s.status, 14) };
+            ui.add(egui::ProgressBar::new(f).desired_width(100.0).text(txt));
+        }
+        Some(s) if s.error.is_some() => {
+            if ui.small_button("Nochmal").clicked() {
+                *start = Some(tag.to_string());
+            }
+            ui.label(RichText::new(backend::trunc(s.error.as_deref().unwrap_or(""), 30)).small().color(p.err))
+                .on_hover_text(s.error.clone().unwrap_or_default());
+        }
+        _ if installed => {
+            ui.label(RichText::new("✓ Installiert").small().color(LEAF));
+        }
+        _ => {
+            let b = egui::Button::new(RichText::new("⬇ Herunterladen").size(12.5));
+            if ui.add_enabled(ok, b).clicked() {
+                *start = Some(tag.to_string());
+            }
         }
     }
 }
@@ -1540,6 +1931,23 @@ fn tok(n: u64) -> String {
 }
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    // test switch: download a model without a window, printing progress
+    if args.get(1).map(String::as_str) == Some("--pull") {
+        let name = args.get(2).cloned().unwrap_or_default();
+        let st: Arc<Mutex<HashMap<String, backend::Pull>>> = Default::default();
+        backend::ollama_pull(backend::OLLAMA_DEFAULT.into(), name.clone(), st.clone(), egui::Context::default());
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let g = st.lock().unwrap();
+            let s = &g[&name];
+            println!("{} {}/{} MB", s.status, s.done >> 20, s.total >> 20);
+            if s.finished || s.error.is_some() {
+                println!("{:?}", s.error);
+                return Ok(());
+            }
+        }
+    }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Leaf")

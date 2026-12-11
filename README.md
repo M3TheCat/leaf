@@ -39,6 +39,8 @@ Claude Code and Codex are great, but they live in the terminal. Leaf puts them, 
 | 🔍 **Search** | Searches chat titles and contents from the sidebar |
 | 📤 **Export** | Right-click a chat and choose *Als Markdown exportieren* |
 | 🔔 **Notifications** | A Windows toast appears when a reply finishes while Leaf is in the background |
+| 🦙 **Local model manager** | Download models from a built-in catalogue (Qwen 4, Qwen 3.8, Qwen 3, Gemma 3, Llama, DeepSeek R1, GPT-OSS, Mistral) or any Ollama / Hugging Face name, with progress and cancel |
+| 🧮 **GPU / RAM placement** | Leaf reads your VRAM and RAM and rates each model: fully on the GPU, split between GPU and RAM, or too big. Per model you can choose *Auto*, *All GPU*, *CPU only* or a GPU-layer slider. A bar shows the real split once a model is loaded |
 | 🌗 **Themes** | Light, dark or follow Windows, with four text sizes |
 
 ## Getting started
@@ -52,6 +54,14 @@ Claude Code and Codex are great, but they live in the terminal. Leaf puts them, 
 3. Go to **Settings → Konten → Anmelden** and sign in once to Claude and Codex.
 4. Pick a model and a working folder at the bottom, then start chatting.
 
+## Local models
+
+Open **Settings → Lokale Modelle**. You don't need to start Ollama yourself: Leaf starts it in the background when it is needed.
+
+- The largest model of each family that fits completely into your graphics memory is marked **Empfohlen**.
+- Models that don't fit into VRAM run partly from system RAM. This is slower, but still usable for MoE models like Qwen 4 (only 3B of 35B parameters are active per token).
+- If you change a model's placement, Leaf unloads it. The next message loads it again with the new setting (Ollama's `num_gpu` option).
+
 ## Build
 
 You need [Rust](https://rustup.rs). The GNU toolchain also needs MinGW (`dlltool`, `windres`) on your PATH.
@@ -60,7 +70,15 @@ You need [Rust](https://rustup.rs). The GNU toolchain also needs MinGW (`dlltool
 cargo build --release
 ```
 
-The build writes `target/release/leaf.exe`. Leaf stores its data in `%APPDATA%\Leaf\data.json`.
+The build writes `target/release/leaf.exe`. Leaf stores its data in `%APPDATA%\Leaf\data.json`, and pasted images go to `%APPDATA%\Leaf\paste`.
+
+Developer switches:
+
+| Command | Effect |
+|---|---|
+| `leaf.exe --tab 3` | Opens the settings on the given page (3 = local models) |
+| `leaf.exe --pull <model>` | Downloads a model without a window, printing progress (works in debug builds, which have a console) |
+| `cargo test` | Unit tests (rate-limit parsing, base64, placement plan) |
 
 ## How it works
 
