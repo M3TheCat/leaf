@@ -576,14 +576,20 @@ fn ollama(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
         return Err("Bitte zuerst ein lokales Modell auswählen.".into());
     }
     ensure_ollama(&r.ollama);
-    let mut msgs = vec![];
+    // small local models drift between languages without a clear instruction, so always send one
+    let mut sys = "You are a helpful assistant in the Leaf desktop app. \
+                   Always answer in the language of the user's latest message; if it is unclear (e.g. a greeting like \"yo\"), answer in German. \
+                   Keep answers clear and to the point."
+        .to_string();
     if r.auto {
-        msgs.push(json!({"role": "system", "content": format!(
-            "You can run PowerShell commands on the user's Windows PC (working folder: {}). \
+        sys += &format!(
+            "\n\nYou can run PowerShell commands on the user's Windows PC (working folder: {}). \
              To run one, reply with exactly one block:\n```run\n<command>\n```\n\
-             You will then get its output. Only do this when it helps; otherwise answer normally. \
-             Answer in the user's language.", r.dir)}));
+             You will then get its output. Only do this when it helps; otherwise answer normally.",
+            r.dir
+        );
     }
+    let mut msgs = vec![json!({"role": "system", "content": sys})];
     for (u, t) in &r.history {
         msgs.push(json!({"role": if *u {"user"} else {"assistant"}, "content": t}));
     }

@@ -1454,8 +1454,12 @@ fn msg(ui: &mut egui::Ui, p: Pal, m: &Msg, i: usize, can_edit: bool, can_regen: 
                 .with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let maxw = ui.available_width() * 0.8;
                     Frame::new().fill(p.bubble).corner_radius(18).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
-                        ui.set_max_width(maxw);
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        // measure the text so short messages get short bubbles (egui otherwise fills maxw)
+                        let tw = ui.fonts_mut(|f| f.layout(m.text.clone(), FontId::proportional(15.0), p.text, maxw).size().x);
+                        let w = if m.files.is_empty() { tw.ceil() + 1.0 } else { maxw };
+                        ui.set_max_width(w);
+                        ui.set_min_width(w);
+                        ui.vertical(|ui| {
                             if !m.files.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
                                     for f in &m.files {
