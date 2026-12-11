@@ -63,6 +63,18 @@ pub enum Role {
 pub struct Msg {
     pub role: Role,
     pub text: String,
+    /// Tool messages: command output, diff or input details (shown when expanded).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// User messages: attached file paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+impl Msg {
+    pub fn new(role: Role, text: impl Into<String>) -> Msg {
+        Msg { role, text: text.into(), detail: String::new(), files: vec![] }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -151,12 +163,14 @@ pub struct Data {
     pub enter_send: bool,
     pub show_tools: bool,
     pub ollama_url: String,
+    pub notify: bool,
 }
 
 impl Default for Data {
     fn default() -> Self {
         Data {
             follow_system: false,
+            notify: true,
             zoom: 1.0,
             enter_send: true,
             show_tools: true,

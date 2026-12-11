@@ -17,7 +17,8 @@ pub const OLLAMA_DEFAULT: &str = "http://127.0.0.1:11434";
 
 pub enum Ev {
     Text(String, bool), // text, starts a new block
-    Tool(String),
+    Tool(String, String), // title, detail
+    ToolOut(String),      // output appended to the last tool step
     Session(String),
     Usage(Usage),
     Limits(Vec<Limit>),
@@ -54,6 +55,47 @@ pub struct Req {
     pub auto: bool,
     pub history: Vec<(bool, String)>, // (is_user, text), used by Ollama
     pub ollama: String, // Ollama server URL
+    pub files: Vec<String>, // attached files
+}
+
+pub fn is_image(path: &str) -> bool {
+    let l = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| l.ends_with(e))
+}
+
+/// Prompt for the CLIs: attached files are listed by path, the CLI reads them itself.
+fn cli_prompt(r: &Req) -> String {
+    if r.files.is_empty() {
+        return r.prompt.clone();
+    }
+    let list: Vec<String> = r.files.iter().map(|f| format!("- {f}")).collect();
+    format!("{}\n\nAngehängte Dateien (bitte lesen):\n{}", r.prompt, list.join("\n"))
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// Shows a Windows toast notification (text passed via env var, no quoting issues).
+pub fn notify(title: &str, body: &str) {
+    const PS: &str = "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;\
+$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);\
+$x=$t.GetElementsByTagName('text');$x.Item(0).AppendChild($t.CreateTextNode($env:LEAF_T))>$null;$x.Item(1).AppendChild($t.CreateTextNode($env:LEAF_B))>$null;\
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($t))";
+    let _ = hidden("powershell")
+        .args(["-NoProfile", "-Command", PS])
+        .env("LEAF_T", title)
+        .env("LEAF_B", body)
+        .stdin(Stdio::null())
+        .spawn();
 }
 
 struct Tx(Sender<Ev>, egui::Context);
@@ -240,7 +282,7 @@ fn run_cli(exe: &Path, args: &[String], r: &Req, ctl: &Ctl, mut on: impl FnMut(&
         .map_err(|e| format!("Start fehlgeschlagen: {e}"))?;
     *ctl.pid.lock().unwrap() = Some(child.id());
     let mut si = child.stdin.take().unwrap();
-    let prompt = r.prompt.clone();
+    let prompt = cli_prompt(r);
     std::thread::spawn(move || {
         let _ = si.write_all(prompt.as_bytes());
     });
@@ -308,9 +350,21 @@ fn claude_run(exe: &Path, r: &Req, tx: &Tx, ctl: &Ctl, mode: &str) -> Result<(),
                             .iter()
                             .find_map(|k| i[*k].as_str())
                             .unwrap_or("");
-                        tx.send(Ev::Tool(format!("{} {}", c["name"].as_str().unwrap_or("Tool"), trunc(d, 140))));
+                        tx.send(Ev::Tool(format!("{} {}", c["name"].as_str().unwrap_or("Tool"), trunc(d, 140)), tool_detail(i)));
                     }
                     _ => {}
+                }
+            }
+        }
+        "user" => {
+            for c in v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
+                let out = match &c["content"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                    _ => String::new(),
+                };
+                if !out.trim().is_empty() {
+                    tx.send(Ev::ToolOut(trunc(out.trim(), 6000)));
                 }
             }
         }
@@ -337,6 +391,21 @@ fn claude_run(exe: &Path, r: &Req, tx: &Tx, ctl: &Ctl, mode: &str) -> Result<(),
         _ => {}
     })?;
     fail.map_or(Ok(()), Err)
+}
+
+/// Readable detail for a Claude tool call: edits as a diff, otherwise the input JSON.
+fn tool_detail(i: &Value) -> String {
+    let lines = |s: &str, pre: &str| s.lines().map(|l| format!("{pre}{l}")).collect::<Vec<_>>().join("\n");
+    if let (Some(o), Some(n)) = (i["old_string"].as_str(), i["new_string"].as_str()) {
+        return trunc(&format!("{}\n{}", lines(o, "- "), lines(n, "+ ")), 6000);
+    }
+    if let Some(c) = i["content"].as_str() {
+        return trunc(&lines(c, "+ "), 6000);
+    }
+    if let Some(c) = i["command"].as_str() {
+        return format!("$ {c}");
+    }
+    trunc(&serde_json::to_string_pretty(i).unwrap_or_default(), 4000)
 }
 
 pub const LIMIT_5H: &str = "5-Stunden-Limit";
@@ -391,6 +460,9 @@ fn codex(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
     if !r.model.is_empty() {
         a.extend(["-m".into(), r.model.clone()]);
     }
+    for f in r.files.iter().filter(|f| is_image(f)) {
+        a.extend(["-i".into(), f.clone()]);
+    }
     if let Some(s) = &r.session {
         a.extend(["resume".into(), s.clone()]);
     }
@@ -406,11 +478,20 @@ fn codex(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
             let i = &v["item"];
             match i["type"].as_str().unwrap_or("") {
                 "agent_message" => tx.send(Ev::Text(i["text"].as_str().unwrap_or("").into(), true)),
-                "command_execution" => tx.send(Ev::Tool(format!("$ {}", trunc(i["command"].as_str().unwrap_or(""), 140)))),
+                "command_execution" => {
+                    let cmd = i["command"].as_str().unwrap_or("");
+                    let mut out = i["aggregated_output"].as_str().unwrap_or("").trim().to_string();
+                    if let Some(code) = i["exit_code"].as_i64().filter(|c| *c != 0) {
+                        out += &format!("\n(Exit-Code {code})");
+                    }
+                    tx.send(Ev::Tool(format!("$ {}", trunc(cmd, 140)), trunc(&out, 6000)));
+                }
                 "file_change" => {
-                    let f: Vec<&str> =
-                        i["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).collect();
-                    tx.send(Ev::Tool(format!("Geändert: {}", f.join(", "))));
+                    let ch: Vec<&Value> = i["changes"].as_array().into_iter().flatten().collect();
+                    let f: Vec<&str> = ch.iter().filter_map(|c| c["path"].as_str()).collect();
+                    let d: Vec<String> =
+                        ch.iter().map(|c| format!("{}  {}", c["kind"].as_str().unwrap_or("update"), c["path"].as_str().unwrap_or(""))).collect();
+                    tx.send(Ev::Tool(format!("Geändert: {}", f.join(", ")), d.join("\n")));
                 }
                 _ => {}
             }
@@ -504,7 +585,24 @@ fn ollama(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
     for (u, t) in &r.history {
         msgs.push(json!({"role": if *u {"user"} else {"assistant"}, "content": t}));
     }
-    msgs.push(json!({"role": "user", "content": r.prompt}));
+    let mut prompt = r.prompt.clone();
+    let mut images = vec![];
+    for f in &r.files {
+        if is_image(f) {
+            match std::fs::read(f) {
+                Ok(b) => images.push(b64(&b)),
+                Err(e) => return Err(format!("{f}: {e}")),
+            }
+        } else {
+            let t = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+            prompt += &format!("\n\n--- Datei {f} ---\n{}", trunc(&String::from_utf8_lossy(&t), 30000));
+        }
+    }
+    let mut last = json!({"role": "user", "content": prompt});
+    if !images.is_empty() {
+        last["images"] = json!(images);
+    }
+    msgs.push(last);
 
     for _ in 0..8 {
         let full = ollama_step(r, &msgs, tx, ctl)?;
@@ -514,9 +612,9 @@ fn ollama(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
         let cmd = if r.auto { extract_run(&full) } else { None };
         msgs.push(json!({"role": "assistant", "content": full}));
         let Some(cmd) = cmd else { break };
-        tx.send(Ev::Tool(format!("$ {}", trunc(&cmd, 140))));
+        tx.send(Ev::Tool(format!("$ {}", trunc(&cmd, 140)), String::new()));
         let out = shell(&cmd, &r.dir, ctl);
-        tx.send(Ev::Tool(trunc(out.trim(), 500)));
+        tx.send(Ev::ToolOut(trunc(out.trim(), 6000)));
         msgs.push(json!({"role": "user", "content": format!("Output:\n{}", trunc(&out, 4000))}));
     }
     Ok(())
@@ -583,6 +681,13 @@ fn shell(cmd: &str, dir: &str, ctl: &Ctl) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn base64() {
+        assert_eq!(super::b64(b"Ma"), "TWE=");
+        assert_eq!(super::b64(b"Man"), "TWFu");
+        assert_eq!(super::b64(b"M"), "TQ==");
+    }
+
     #[test]
     fn claude_limits_from_real_event() {
         let v: serde_json::Value = serde_json::from_str(r#"{"status":"allowed","resetsAt":1796949600,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.2,"resetsAt":1796949600,"status":"allowed"},"seven_day":{"utilization":0.15,"resetsAt":1797472800,"status":"allowed"}}}"#).unwrap();

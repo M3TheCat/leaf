@@ -7,6 +7,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Modifiers, RichText,
     Sense, Stroke, TextStyle, Vec2,
 };
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use store::*;
 
@@ -102,7 +103,12 @@ struct App {
     d: Data,
     cur: u64, // selected chat id, 0 = new chat
     input: String,
-    job: Option<(u64, Job)>,
+    jobs: HashMap<u64, Job>,
+    unread: HashSet<u64>,
+    attach: Vec<String>,
+    editing: Option<(u64, usize)>,
+    v_was_down: bool, // (chat, message index) being edited
+    search: String,
     models: Arc<Mutex<Option<Vec<String>>>>,
     settings_open: bool,
     tab: usize,
@@ -130,10 +136,18 @@ impl App {
             let at = fam.iter().position(|n| n == "ui").map_or(0, |i| i + 1);
             fam.insert(at, "sym".into());
         }
+        // bold face for **markdown**, with the regular fonts as fallback
+        let mut bold = vec![];
+        if let Ok(b) = std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf") {
+            f.font_data.insert("bold".into(), Arc::new(egui::FontData::from_owned(b)));
+            bold.push("bold".to_string());
+        }
+        bold.extend(f.families[&FontFamily::Proportional].iter().cloned());
+        f.families.insert(FontFamily::Name("bold".into()), bold);
         cc.egui_ctx.set_fonts(f);
         let d = Data::load();
         let cur = d.chats.first().map_or(0, |c| c.id);
-        let app = App { d, cur, input: String::new(), job: None, models: Default::default(), settings_open: false, tab: 0, confirm_clear: false, dark: false, themed: None, focused: false, setup: Default::default(), was_busy: false };
+        let app = App { d, cur, input: String::new(), jobs: HashMap::new(), unread: HashSet::new(), attach: vec![], editing: None, search: String::new(), v_was_down: false, models: Default::default(), settings_open: false, tab: 0, confirm_clear: false, dark: false, themed: None, focused: false, setup: Default::default(), was_busy: false };
         app.refresh_models(&cc.egui_ctx);
         backend::check(app.setup.clone(), cc.egui_ctx.clone());
         app
@@ -184,9 +198,25 @@ impl App {
 
     fn send(&mut self, ctx: &egui::Context) {
         let text = self.input.trim().to_string();
-        if text.is_empty() || self.job.is_some() {
+        if text.is_empty() && self.attach.is_empty() {
             return;
         }
+        if self.jobs.contains_key(&self.cur) {
+            return;
+        }
+        // editing an earlier message: drop it and everything after, start a fresh CLI session
+        if let Some((cid, at)) = self.editing.take() {
+            if let Some(c) = self.d.chats.iter_mut().find(|c| c.id == cid && c.id == self.cur) {
+                c.msgs.truncate(at);
+                c.session = None;
+            }
+        }
+        let files = std::mem::take(&mut self.attach);
+        self.input.clear();
+        self.send_text(text, files, ctx);
+    }
+
+    fn send_text(&mut self, text: String, files: Vec<String>, ctx: &egui::Context) {
         if self.idx().is_none() {
             let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
             self.d.chats.insert(0, Chat { id, model: self.d.last.clone(), dir: self.d.dir.clone(), ..Default::default() });
@@ -194,7 +224,7 @@ impl App {
         }
         let i = self.idx().unwrap();
         let c = &mut self.d.chats[i];
-        let history = c
+        let history: Vec<(bool, String)> = c
             .msgs
             .iter()
             .filter_map(|m| match m.role {
@@ -204,60 +234,162 @@ impl App {
             })
             .collect();
         if c.title.is_empty() {
-            c.title = backend::trunc(text.lines().next().unwrap_or(""), 40);
+            let first = text.lines().next().unwrap_or("").to_string();
+            let first = if first.is_empty() { files.first().map(|f| file_name(f)).unwrap_or_default() } else { first };
+            c.title = backend::trunc(&first, 40);
         }
-        c.msgs.push(Msg { role: Role::User, text: text.clone() });
+        c.msgs.push(Msg { files: files.clone(), ..Msg::new(Role::User, text.clone()) });
+        // a CLI without a session (new model, edited or regenerated turn) gets the earlier turns as context
+        let mut prompt = text;
+        if c.model.p != Provider::Ollama && c.session.is_none() && !history.is_empty() {
+            let mut t = String::new();
+            for (u, m) in &history {
+                t += &format!("{}: {}\n\n", if *u { "Nutzer" } else { "Assistent" }, m);
+            }
+            let t: String = t.chars().rev().take(30000).collect::<Vec<_>>().into_iter().rev().collect();
+            prompt = format!("Bisheriger Verlauf dieses Chats:\n\n{t}---\nNeue Nachricht:\n{prompt}");
+        }
         let req = Req {
             provider: c.model.p,
             model: c.model.m.clone(),
-            prompt: text,
+            prompt,
             dir: c.dir.clone(),
             session: c.session.clone(),
             auto: self.d.auto,
             history,
             ollama: self.d.ollama_url.clone(),
+            files,
         };
-        self.job = Some((c.id, backend::start(req, ctx.clone())));
-        self.input.clear();
+        self.jobs.insert(c.id, backend::start(req, ctx.clone()));
         self.d.save();
     }
 
-    fn poll(&mut self) {
-        let Some((cid, job)) = &self.job else { return };
-        let cid = *cid;
-        let evs: Vec<Ev> = job.rx.try_iter().collect();
-        let Data { chats, usage, .. } = &mut self.d;
-        let mut chat = chats.iter_mut().find(|c| c.id == cid);
-        let prov = chat.as_ref().map_or(Provider::Claude, |c| c.model.p) as usize;
-        let mut done = false;
-        for ev in evs {
-            match ev {
-                Ev::Usage(u) => usage[prov].add(&u),
-                Ev::Limits(l) => usage[prov].set_limits(l),
-                Ev::Done => done = true,
-                ev => {
-                    let Some(c) = chat.as_deref_mut() else { continue };
-                    match ev {
-                        Ev::Text(t, block) => match c.msgs.last_mut() {
-                            Some(m) if m.role == Role::Assistant => {
-                                if block && !m.text.is_empty() {
-                                    m.text.push_str("\n\n");
+    /// Re-run the last user message of the current chat.
+    fn regenerate(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.idx() else { return };
+        if self.jobs.contains_key(&self.cur) {
+            return;
+        }
+        let c = &mut self.d.chats[i];
+        let Some(at) = c.msgs.iter().rposition(|m| m.role == Role::User) else { return };
+        let m = c.msgs[at].clone();
+        c.msgs.truncate(at);
+        c.session = None;
+        self.send_text(m.text, m.files, ctx);
+    }
+
+    fn stop(&mut self, id: u64) {
+        if let Some(j) = self.jobs.remove(&id) {
+            j.stop();
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let ids: Vec<u64> = self.jobs.keys().copied().collect();
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        for cid in ids {
+            let evs: Vec<Ev> = self.jobs[&cid].rx.try_iter().collect();
+            let Data { chats, usage, .. } = &mut self.d;
+            let mut chat = chats.iter_mut().find(|c| c.id == cid);
+            let prov = chat.as_ref().map_or(Provider::Claude, |c| c.model.p) as usize;
+            let mut done = false;
+            for ev in evs {
+                match ev {
+                    Ev::Usage(u) => usage[prov].add(&u),
+                    Ev::Limits(l) => usage[prov].set_limits(l),
+                    Ev::Done => done = true,
+                    ev => {
+                        let Some(c) = chat.as_deref_mut() else { continue };
+                        match ev {
+                            Ev::Text(t, block) => match c.msgs.last_mut() {
+                                Some(m) if m.role == Role::Assistant => {
+                                    if block && !m.text.is_empty() {
+                                        m.text.push_str("\n\n");
+                                    }
+                                    m.text.push_str(&t);
                                 }
-                                m.text.push_str(&t);
+                                _ => c.msgs.push(Msg::new(Role::Assistant, t)),
+                            },
+                            Ev::Tool(t, d) => c.msgs.push(Msg { detail: d, ..Msg::new(Role::Tool, t) }),
+                            Ev::ToolOut(o) => {
+                                if let Some(m) = c.msgs.iter_mut().rev().find(|m| m.role == Role::Tool) {
+                                    if !m.detail.is_empty() {
+                                        m.detail.push_str("\n\n");
+                                    }
+                                    m.detail.push_str(&o);
+                                }
                             }
-                            _ => c.msgs.push(Msg { role: Role::Assistant, text: t }),
-                        },
-                        Ev::Tool(t) => c.msgs.push(Msg { role: Role::Tool, text: t }),
-                        Ev::Error(e) => c.msgs.push(Msg { role: Role::Error, text: e }),
-                        Ev::Session(s) => c.session = Some(s),
-                        _ => {}
+                            Ev::Error(e) => c.msgs.push(Msg::new(Role::Error, e)),
+                            Ev::Session(s) => c.session = Some(s),
+                            _ => {}
+                        }
                     }
                 }
             }
+            if done {
+                self.jobs.remove(&cid);
+                if cid != self.cur || !focused {
+                    self.unread.insert(cid);
+                }
+                if !focused && self.d.notify {
+                    let c = self.d.chats.iter().find(|c| c.id == cid);
+                    let title = c.map_or(String::new(), |c| c.title.clone());
+                    let failed = c.and_then(|c| c.msgs.last()).is_some_and(|m| m.role == Role::Error);
+                    backend::notify(if failed { "Leaf – Fehler" } else { "Leaf – fertig" }, &title);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                }
+                self.d.save();
+            }
         }
-        if done {
-            self.job = None;
-            self.d.save();
+    }
+
+    fn export(&self, id: u64) {
+        let Some(c) = self.d.chats.iter().find(|c| c.id == id) else { return };
+        let name: String = c.title.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect();
+        let Some(path) = rfd::FileDialog::new().set_file_name(format!("{}.md", name.trim())).add_filter("Markdown", &["md"]).save_file() else {
+            return;
+        };
+        let mut out = format!("# {}\n\n_{} · {}_\n\n", c.title, c.model.label(), c.dir);
+        for m in &c.msgs {
+            match m.role {
+                Role::User => {
+                    out += &format!("**Du:**\n\n{}\n\n", m.text);
+                    for f in &m.files {
+                        out += &format!("- 📎 `{f}`\n");
+                    }
+                }
+                Role::Assistant => out += &format!("**{}:**\n\n{}\n\n", c.model.label(), m.text),
+                Role::Tool => out += &format!("> › `{}`\n\n", m.text),
+                Role::Error => out += &format!("> ⚠ {}\n\n", m.text),
+            }
+        }
+        let _ = std::fs::write(path, out);
+    }
+
+    fn add_files(&mut self, paths: impl IntoIterator<Item = String>) {
+        for p in paths {
+            if !self.attach.contains(&p) {
+                self.attach.push(p);
+            }
+        }
+    }
+
+    /// Ctrl+V: files copied in Explorer or an image in the clipboard become attachments.
+    fn paste_clipboard(&mut self) {
+        let Ok(mut cb) = arboard::Clipboard::new() else { return };
+        if let Ok(list) = cb.get().file_list() {
+            if !list.is_empty() {
+                self.add_files(list.into_iter().map(|p| p.to_string_lossy().into_owned()));
+                return;
+            }
+        }
+        if let Ok(img) = cb.get_image() {
+            let dir = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or(".".into())).join("Leaf").join("paste");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("bild-{}.png", now_ms()));
+            if save_png(&path, img.width as u32, img.height as u32, &img.bytes).is_ok() {
+                self.add_files([path.to_string_lossy().into_owned()]);
+            }
         }
     }
 
@@ -274,13 +406,49 @@ impl App {
             if row(ui, p, "+   Neuer Chat", false).clicked() {
                 self.cur = 0;
                 self.input.clear();
+                self.editing = None;
             }
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+            Frame::new().fill(p.bubble).corner_radius(8).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("🔍").size(12.0).color(p.weak));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .frame(false)
+                            .hint_text(RichText::new("Chats durchsuchen").color(p.weak))
+                            .desired_width(ui.available_width() - 22.0),
+                    );
+                    if !self.search.is_empty() && ui.small_button("✕").clicked() {
+                        self.search.clear();
+                    }
+                    if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.search.clear();
+                    }
+                });
+            });
+            ui.add_space(8.0);
             ui.label(RichText::new("Chats").small().color(p.weak));
-            let (mut pick, mut del) = (None, None);
+            let q = self.search.trim().to_lowercase();
+            let (mut pick, mut del, mut exp) = (None, None, None);
             egui::ScrollArea::vertical().max_height((ui.available_height() - 80.0).max(50.0)).show(ui, |ui| {
+                let mut shown = 0;
                 for c in &self.d.chats {
-                    let r = row(ui, p, &backend::trunc(&c.title, 24), c.id == self.cur);
+                    let hit = q.is_empty() || c.title.to_lowercase().contains(&q) || c.msgs.iter().any(|m| m.text.to_lowercase().contains(&q));
+                    if !hit {
+                        continue;
+                    }
+                    shown += 1;
+                    let r = row(ui, p, &backend::trunc(&c.title, 22), c.id == self.cur);
+                    // status dot: running (pulsing) or finished but not yet seen
+                    let dot = r.rect.right_center() - Vec2::new(40.0, 0.0);
+                    if self.jobs.contains_key(&c.id) {
+                        let t = ui.input(|i| i.time) as f32;
+                        let a = 0.45 + 0.55 * (t * 4.0).sin().abs();
+                        ui.painter().circle_filled(dot, 4.0, LEAF.gamma_multiply(a));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                    } else if self.unread.contains(&c.id) {
+                        ui.painter().circle_filled(dot, 4.0, LEAF);
+                    }
                     // hover shows a delete "x" on the right
                     let x = egui::Rect::from_center_size(r.rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(22.0));
                     let over_x = r.hover_pos().is_some_and(|pos| x.contains(pos));
@@ -297,20 +465,29 @@ impl App {
                         if over_x { del = Some(c.id) } else { pick = Some(c.id) }
                     }
                     r.context_menu(|ui| {
+                        if ui.button("Als Markdown exportieren …").clicked() {
+                            exp = Some(c.id);
+                            ui.close();
+                        }
                         if ui.button("Löschen").clicked() {
                             del = Some(c.id);
                             ui.close();
                         }
                     });
                 }
+                if shown == 0 && !q.is_empty() {
+                    ui.label(RichText::new("Keine Treffer").small().color(p.weak));
+                }
             });
             if let Some(id) = pick {
                 self.cur = id;
+                self.editing = None;
+            }
+            if let Some(id) = exp {
+                self.export(id);
             }
             if let Some(id) = del {
-                if self.job.as_ref().is_some_and(|j| j.0 == id) {
-                    self.job.take().unwrap().1.stop();
-                }
+                self.stop(id);
                 self.d.chats.retain(|c| c.id != id);
                 if self.cur == id {
                     self.cur = 0;
@@ -328,22 +505,54 @@ impl App {
     fn composer(&mut self, ctx: &egui::Context, p: Pal) {
         let frame = Frame::new().fill(p.bg).inner_margin(Margin { left: 0, right: 0, top: 6, bottom: 18 });
         egui::TopBottomPanel::bottom("composer").frame(frame).show_separator_line(false).show(ctx, |ui| {
-            let (mut do_send, mut do_stop) = (false, false);
+            let (mut do_send, mut do_stop, mut do_paste) = (false, false, false);
             column(ui, WIDTH, |ui| {
+                if self.editing.is_some_and(|(c, _)| c == self.cur) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("✎ Nachricht bearbeiten – Senden ersetzt sie und alles danach").small().color(p.weak));
+                        if ui.small_button("Abbrechen").clicked() {
+                            self.editing = None;
+                            self.input.clear();
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
                 Frame::new()
                     .fill(p.input)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(22)
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
+                        if !self.attach.is_empty() {
+                            let mut rm = None;
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, f) in self.attach.iter().enumerate() {
+                                    if chip(ui, p, f, true) {
+                                        rm = Some(i);
+                                    }
+                                }
+                            });
+                            if let Some(i) = rm {
+                                self.attach.remove(i);
+                            }
+                            ui.add_space(6.0);
+                        }
                         let id = Id::new("input");
                         if !self.focused {
                             ui.memory_mut(|m| m.request_focus(id));
                             self.focused = true;
                         }
-                        if ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(if self.d.enter_send { Modifiers::NONE } else { Modifiers::COMMAND }, Key::Enter)) {
+                        let has_focus = ui.memory(|m| m.has_focus(id));
+                        if has_focus && ui.input_mut(|i| i.consume_key(if self.d.enter_send { Modifiers::NONE } else { Modifiers::COMMAND }, Key::Enter)) {
                             do_send = true;
                         }
+                        // Ctrl+V without text in the clipboard (image or files) -> attachment
+                        // (egui drops Ctrl+V entirely when the clipboard holds no text, so ask Windows directly)
+                        let v_down = ctrl_v_down();
+                        if has_focus && v_down && !self.v_was_down {
+                            do_paste = !ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(t) if !t.is_empty())));
+                        }
+                        self.v_was_down = v_down;
                         let hint = format!("Nachricht an {}", self.model().label());
                         egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                             ui.add(
@@ -358,6 +567,12 @@ impl App {
                         });
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
+                            let b = egui::Button::new(RichText::new("+").size(16.0).color(p.weak)).corner_radius(12);
+                            if ui.add(b).on_hover_text("Dateien anhängen (auch per Drag & Drop oder Strg+V)").clicked() {
+                                if let Some(f) = rfd::FileDialog::new().set_directory(self.dir()).pick_files() {
+                                    self.add_files(f.into_iter().map(|p| p.to_string_lossy().into_owned()));
+                                }
+                            }
                             self.model_picker(ui, p);
                             self.auto_pill(ui, p);
                             let dir = self.dir();
@@ -369,9 +584,9 @@ impl App {
                                 }
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let running = self.job.is_some();
+                                let running = self.jobs.contains_key(&self.cur);
                                 let (rect, r) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-                                let active = running || !self.input.trim().is_empty();
+                                let active = running || !self.input.trim().is_empty() || !self.attach.is_empty();
                                 ui.painter().circle_filled(rect.center(), 16.0, if active { p.text } else { p.border });
                                 let icon = if running { "■" } else { "↑" };
                                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(16.0), p.bg);
@@ -382,10 +597,11 @@ impl App {
                         });
                     });
             });
+            if do_paste {
+                self.paste_clipboard();
+            }
             if do_stop {
-                if let Some((_, j)) = &self.job {
-                    j.stop();
-                }
+                self.stop(self.cur);
             }
             if do_send {
                 self.send(ui.ctx());
@@ -457,7 +673,23 @@ impl App {
 
     fn messages(&mut self, ctx: &egui::Context, p: Pal) {
         egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx, |ui| {
-            let running = self.job.as_ref().is_some_and(|j| j.0 == self.cur);
+            // drag & drop: overlay while hovering, attach on drop
+            let (hovering, dropped) = ui.input(|i| {
+                (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>())
+            });
+            if !dropped.is_empty() {
+                self.add_files(dropped.into_iter().map(|p| p.to_string_lossy().into_owned()));
+            }
+            if hovering {
+                let r = ui.max_rect().shrink(16.0);
+                ui.painter().rect_filled(r, 16.0, p.bubble.gamma_multiply(0.9));
+                ui.painter().rect_stroke(r, 16.0, Stroke::new(2.0_f32, LEAF), egui::StrokeKind::Inside);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Dateien hier ablegen", FontId::proportional(20.0), p.text);
+            }
+            if ui.input(|i| i.viewport().focused.unwrap_or(true)) {
+                self.unread.remove(&self.cur);
+            }
+            let running = self.jobs.contains_key(&self.cur);
             let chat = self.d.chats.iter().find(|c| c.id == self.cur).filter(|c| !c.msgs.is_empty());
             let Some(c) = chat else {
                 ui.vertical_centered(|ui| {
@@ -476,11 +708,20 @@ impl App {
                 });
                 return;
             };
+            let last_ai = c.msgs.iter().rposition(|m| m.role == Role::Assistant);
+            let last_user = c.msgs.iter().rposition(|m| m.role == Role::User);
+            let mut act = None;
             egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
                 ui.add_space(28.0);
                 column(ui, WIDTH, |ui| {
-                    for m in c.msgs.iter().filter(|m| self.d.show_tools || m.role != Role::Tool) {
-                        msg(ui, p, m);
+                    for (i, m) in c.msgs.iter().enumerate() {
+                        if !self.d.show_tools && m.role == Role::Tool {
+                            continue;
+                        }
+                        let can_regen = !running && last_ai == Some(i) && last_user.is_some_and(|u| u < i);
+                        if let Some(a) = msg(ui, p, m, i, !running, can_regen) {
+                            act = Some(a);
+                        }
                         ui.add_space(14.0);
                     }
                     if running {
@@ -489,6 +730,19 @@ impl App {
                 });
                 ui.add_space(20.0);
             });
+            match act {
+                Some(Action::Copy(t)) => ui.ctx().copy_text(t),
+                Some(Action::Regen) => self.regenerate(ui.ctx()),
+                Some(Action::Edit(i)) => {
+                    let m = self.d.chats[self.idx().unwrap()].msgs[i].clone();
+                    self.input = m.text;
+                    self.attach = m.files;
+                    self.editing = Some((self.cur, i));
+                    self.focused = false;
+                }
+                Some(Action::Open(path)) => open_path(&path),
+                None => {}
+            }
         });
     }
 
@@ -574,7 +828,7 @@ impl App {
             }
         });
         if clear {
-            if let Some((_, j)) = self.job.take() {
+            for (_, j) in self.jobs.drain() {
                 j.stop();
             }
             self.d.chats.clear();
@@ -604,6 +858,9 @@ impl App {
         });
         item(ui, p, "Arbeitsschritte anzeigen", "Zeigt Befehle und Dateiänderungen der Modelle im Chat.", |ui| {
             switch(ui, p, &mut self.d.show_tools);
+        });
+        item(ui, p, "Benachrichtigungen", "Windows-Meldung, wenn eine Antwort fertig ist und Leaf nicht im Vordergrund liegt.", |ui| {
+            switch(ui, p, &mut self.d.notify);
         });
     }
 
@@ -745,7 +1002,7 @@ impl eframe::App for App {
         if (ctx.zoom_factor() - self.d.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(self.d.zoom);
         }
-        self.poll();
+        self.poll(ctx);
         let busy = self.setup.lock().unwrap().busy.is_some();
         if self.was_busy && !busy {
             self.refresh_models(ctx); // after an install, Ollama may now be running
@@ -791,50 +1048,452 @@ fn row(ui: &mut egui::Ui, p: Pal, text: &str, sel: bool) -> egui::Response {
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn msg(ui: &mut egui::Ui, p: Pal, m: &Msg) {
+enum Action {
+    Copy(String),
+    Regen,
+    Edit(usize),
+    Open(String),
+}
+
+fn msg(ui: &mut egui::Ui, p: Pal, m: &Msg, i: usize, can_edit: bool, can_regen: bool) -> Option<Action> {
+    let mut act = None;
     match m.role {
         Role::User => {
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                let maxw = ui.available_width() * 0.8;
-                Frame::new().fill(p.bubble).corner_radius(18).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
-                    ui.set_max_width(maxw);
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&m.text).color(p.text)).wrap());
+            let r = ui
+                .with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let maxw = ui.available_width() * 0.8;
+                    Frame::new().fill(p.bubble).corner_radius(18).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
+                        ui.set_max_width(maxw);
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            if !m.files.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for f in &m.files {
+                                        if chip(ui, p, f, false) {
+                                            act = Some(Action::Open(f.clone()));
+                                        }
+                                    }
+                                });
+                            }
+                            if !m.text.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(&m.text).color(p.text)).wrap());
+                            }
+                        });
                     });
-                });
+                })
+                .response;
+            // small actions under the bubble, visible on hover
+            let hovered = ui.rect_contains_pointer(r.rect.expand2(Vec2::new(0.0, 22.0)));
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                ui.set_height(20.0);
+                if hovered {
+                    if tiny(ui, p, "⧉", "Kopieren") {
+                        act = Some(Action::Copy(m.text.clone()));
+                    }
+                    if can_edit && tiny(ui, p, "✎", "Bearbeiten") {
+                        act = Some(Action::Edit(i));
+                    }
+                }
             });
         }
-        Role::Assistant => md(ui, p, &m.text),
-        Role::Tool => {
-            ui.label(RichText::new(format!("›  {}", m.text)).monospace().size(12.0).color(p.weak));
+        Role::Assistant => {
+            if let Some(a) = md(ui, p, &m.text) {
+                act = Some(a);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if tiny(ui, p, "⧉", "Antwort kopieren") {
+                    act = Some(Action::Copy(m.text.clone()));
+                }
+                if can_regen && tiny(ui, p, "↻", "Neu erzeugen") {
+                    act = Some(Action::Regen);
+                }
+            });
         }
+        Role::Tool => tool_card(ui, p, m, i),
         Role::Error => {
             ui.label(RichText::new(&m.text).color(p.err));
         }
     }
+    act
 }
 
-/// Minimal markdown: code fences get a box, heading hashes and bold markers are stripped.
-fn md(ui: &mut egui::Ui, p: Pal, text: &str) {
-    for (i, part) in text.split("```").enumerate() {
-        if i % 2 == 0 {
-            let t: Vec<String> = part
-                .trim_matches('\n')
-                .lines()
-                .map(|l| if l.starts_with('#') { l.trim_start_matches('#').trim_start().to_string() } else { l.to_string() })
-                .collect();
-            let t = t.join("\n").replace("**", "");
-            if !t.trim().is_empty() {
-                ui.label(RichText::new(t).color(p.text));
+/// A tool step: one line, expands to show input/output; diffs get red/green lines.
+fn tool_card(ui: &mut egui::Ui, p: Pal, m: &Msg, i: usize) {
+    let title = RichText::new(format!("›  {}", m.text)).monospace().size(12.0).color(p.weak);
+    if m.detail.trim().is_empty() {
+        ui.label(title);
+        return;
+    }
+    let id = ui.make_persistent_id(("tool", i, m.text.len()));
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+        .show_header(ui, |ui| {
+            if ui.add(egui::Label::new(title).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+                st.toggle(ui);
+                st.store(ui.ctx());
             }
-        } else {
-            let code = part.split_once('\n').map_or(part, |(_, c)| c).trim_end();
-            Frame::new().fill(p.code).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
+        })
+        .body(|ui| {
+            Frame::new().fill(p.code).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(code).monospace().color(p.text));
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    let (add, del) = if ui.visuals().dark_mode { (hex(0x4ade80), hex(0xf87171)) } else { (hex(0x15803d), hex(0xb91c1c)) };
+                    let mut job = egui::text::LayoutJob::default();
+                    for line in m.detail.lines() {
+                        let c = if line.starts_with("+ ") || line.starts_with("+++") {
+                            add
+                        } else if line.starts_with("- ") || line.starts_with("---") {
+                            del
+                        } else {
+                            p.text
+                        };
+                        job.append(&format!("{line}\n"), 0.0, egui::TextFormat::simple(FontId::monospace(12.0), c));
+                    }
+                    ui.add(egui::Label::new(job).selectable(true));
+                });
             });
+        });
+}
+
+fn tiny(ui: &mut egui::Ui, p: Pal, icon: &str, tip: &str) -> bool {
+    let b = egui::Button::new(RichText::new(icon).size(13.0).color(p.weak)).frame(false).min_size(Vec2::new(24.0, 20.0));
+    ui.add(b).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Attachment chip; returns true when its ✕ (removable) or the chip itself is clicked.
+fn chip(ui: &mut egui::Ui, p: Pal, path: &str, removable: bool) -> bool {
+    let icon = if backend::is_image(path) { "🖼" } else { "📄" };
+    let mut hit = false;
+    Frame::new().fill(p.border).corner_radius(10).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let r = ui.add(egui::Label::new(RichText::new(format!("{icon} {}", backend::trunc(&file_name(path), 28))).size(12.0)).sense(Sense::click()));
+            let r = r.on_hover_text(path);
+            if removable {
+                hit = ui.add(egui::Button::new(RichText::new("✕").size(11.0).color(p.weak)).frame(false)).clicked();
+            } else {
+                hit = r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            }
+        });
+    });
+    hit
+}
+
+// ---------- markdown ----------
+
+/// Markdown renderer: headings, lists, quotes, tables, rules, **bold**, *italic*,
+/// `code`, [links](url) and fenced code blocks with syntax colours and a copy button.
+fn md(ui: &mut egui::Ui, p: Pal, text: &str) -> Option<Action> {
+    let mut act = None;
+    for (i, part) in text.split("```").enumerate() {
+        if i % 2 == 1 {
+            let (lang, code) = part.split_once('\n').unwrap_or(("", part));
+            if code_block(ui, p, lang.trim(), code.trim_end()) {
+                act = Some(Action::Copy(code.trim_end().to_string()));
+            }
+            continue;
+        }
+        let lines: Vec<&str> = part.trim_matches('\n').lines().collect();
+        let mut k = 0;
+        let mut para: Vec<&str> = vec![];
+        let flush = |ui: &mut egui::Ui, para: &mut Vec<&str>| {
+            if !para.is_empty() {
+                rich(ui, p, &para.join("\n"), 15.0, false, p.text);
+                para.clear();
+            }
+        };
+        while k < lines.len() {
+            let raw = lines[k];
+            let l = raw.trim_start();
+            let indent = (raw.len() - l.len()) as f32 * 5.0;
+            if l.is_empty() {
+                flush(ui, &mut para);
+                ui.add_space(4.0);
+            } else if l.starts_with('#') {
+                flush(ui, &mut para);
+                let n = l.chars().take_while(|c| *c == '#').count();
+                let size = match n { 1 => 22.0, 2 => 19.0, 3 => 17.0, _ => 15.5 };
+                ui.add_space(6.0);
+                rich(ui, p, l[n..].trim(), size, true, p.text);
+                ui.add_space(2.0);
+            } else if l.chars().all(|c| c == '-' || c == '*' || c == '_') && l.len() >= 3 {
+                flush(ui, &mut para);
+                ui.separator();
+            } else if l.starts_with('|') {
+                flush(ui, &mut para);
+                let mut rows = vec![];
+                while k < lines.len() && lines[k].trim_start().starts_with('|') {
+                    let r = lines[k].trim().trim_matches('|');
+                    let cells: Vec<String> = r.split('|').map(|c| c.trim().to_string()).collect();
+                    if !cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')) {
+                        rows.push(cells);
+                    }
+                    k += 1;
+                }
+                table(ui, p, &rows, k);
+                continue;
+            } else if let Some(rest) = l.strip_prefix("> ").or(l.strip_prefix(">").filter(|_| l == ">")) {
+                flush(ui, &mut para);
+                Frame::new().inner_margin(Margin { left: 10, right: 0, top: 2, bottom: 2 }).show(ui, |ui| {
+                    let r = rich(ui, p, rest, 15.0, false, p.weak);
+                    ui.painter().vline(r.left() - 8.0, r.y_range(), Stroke::new(3.0_f32, p.border));
+                });
+            } else if let Some((mark, rest)) = list_item(l) {
+                flush(ui, &mut para);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(indent + 4.0);
+                    ui.add_sized([18.0, 20.0], egui::Label::new(RichText::new(mark).color(p.weak)));
+                    ui.vertical(|ui| {
+                        rich(ui, p, rest, 15.0, false, p.text);
+                    });
+                });
+            } else {
+                para.push(raw);
+            }
+            k += 1;
+        }
+        flush(ui, &mut para);
+    }
+    act
+}
+
+fn list_item(l: &str) -> Option<(String, &str)> {
+    for b in ["- ", "* ", "+ "] {
+        if let Some(r) = l.strip_prefix(b) {
+            if let Some(r2) = r.strip_prefix("[ ] ") {
+                return Some(("☐".into(), r2));
+            }
+            if let Some(r2) = r.strip_prefix("[x] ").or(r.strip_prefix("[X] ")) {
+                return Some(("☑".into(), r2));
+            }
+            return Some(("•".into(), r));
         }
     }
+    let d = l.chars().take_while(|c| c.is_ascii_digit()).count();
+    if d > 0 && d < 4 {
+        let rest = &l[d..];
+        if let Some(r) = rest.strip_prefix(". ").or(rest.strip_prefix(") ")) {
+            return Some((format!("{}.", &l[..d]), r));
+        }
+    }
+    None
+}
+
+fn table(ui: &mut egui::Ui, p: Pal, rows: &[Vec<String>], salt: usize) {
+    if rows.is_empty() {
+        return;
+    }
+    Frame::new().stroke(Stroke::new(1.0_f32, p.border)).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
+        egui::ScrollArea::horizontal().id_salt(("table", salt, rows.len())).show(ui, |ui| {
+            egui::Grid::new(("grid", salt, rows.len(), ui.next_auto_id())).striped(true).spacing(Vec2::new(18.0, 6.0)).show(ui, |ui| {
+                for (r, row) in rows.iter().enumerate() {
+                    for c in row {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(320.0);
+                            rich(ui, p, c, 14.0, r == 0, p.text);
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    });
+}
+
+/// Renders one block of inline markdown; links are clickable. Returns the drawn rect.
+fn rich(ui: &mut egui::Ui, p: Pal, text: &str, size: f32, strong: bool, color: Color32) -> egui::Rect {
+    let link_c = if ui.visuals().dark_mode { hex(0x7cc4ff) } else { hex(0x1d63d8) };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = ui.available_width();
+    let mut links: Vec<(std::ops::Range<usize>, String)> = vec![];
+    let mut nchars = 0usize;
+    let (mut bold, mut ital) = (strong, false);
+    let fmt = |bold: bool, ital: bool, code: bool, link: bool| {
+        let mut f = egui::TextFormat::simple(if code { FontId::monospace(size * 0.9) } else { FontId::proportional(size) }, if link { link_c } else { color });
+        if bold {
+            // no bold Segoe face loaded: fake it with a slightly brighter colour + thicker underline-free look
+            f.color = if link { link_c } else { ui.visuals().strong_text_color() };
+            f.font_id = FontId::new(size, FontFamily::Name("bold".into()));
+        }
+        f.italics = ital;
+        if code {
+            f.background = p.code;
+        }
+        if link {
+            f.underline = Stroke::new(1.0_f32, link_c);
+        }
+        f
+    };
+    let push = |job: &mut egui::text::LayoutJob, s: &str, f: egui::TextFormat, nchars: &mut usize| {
+        if !s.is_empty() {
+            job.append(s, 0.0, f);
+            *nchars += s.chars().count();
+        }
+    };
+    let mut buf = String::new();
+    let cs: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let rest: String = cs[i..].iter().take(2).collect();
+        if cs[i] == '`' {
+            if let Some(e) = cs[i + 1..].iter().position(|c| *c == '`') {
+                push(&mut job, &buf, fmt(bold, ital, false, false), &mut nchars);
+                buf.clear();
+                let code: String = cs[i + 1..i + 1 + e].iter().collect();
+                push(&mut job, &format!("\u{2009}{code}\u{2009}"), fmt(false, false, true, false), &mut nchars);
+                i += e + 2;
+                continue;
+            }
+        }
+        if rest == "**" || rest == "__" {
+            push(&mut job, &buf, fmt(bold, ital, false, false), &mut nchars);
+            buf.clear();
+            bold = !bold;
+            i += 2;
+            continue;
+        }
+        if cs[i] == '*' && cs.get(i + 1).is_some_and(|c| !c.is_whitespace()) || cs[i] == '*' && ital {
+            push(&mut job, &buf, fmt(bold, ital, false, false), &mut nchars);
+            buf.clear();
+            ital = !ital;
+            i += 1;
+            continue;
+        }
+        if cs[i] == '[' {
+            let s: String = cs[i..].iter().collect();
+            if let Some(close) = s.find("](") {
+                if let Some(end) = s[close..].find(')') {
+                    let label = &s[1..close];
+                    let url = &s[close + 2..close + end];
+                    if !label.contains('\n') && !url.contains(' ') {
+                        push(&mut job, &buf, fmt(bold, ital, false, false), &mut nchars);
+                        buf.clear();
+                        let start = nchars;
+                        push(&mut job, label, fmt(bold, ital, false, true), &mut nchars);
+                        links.push((start..nchars, url.to_string()));
+                        i += s[..close + end + 1].chars().count();
+                        continue;
+                    }
+                }
+            }
+        }
+        if (rest == "ht") && cs[i..].iter().take(8).collect::<String>().starts_with("http") {
+            let url: String = cs[i..].iter().take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ']' | '>' | '"')).collect();
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let url = url.trim_end_matches(['.', ',', ';', ':']).to_string();
+                push(&mut job, &buf, fmt(bold, ital, false, false), &mut nchars);
+                buf.clear();
+                let start = nchars;
+                push(&mut job, &url, fmt(bold, ital, false, true), &mut nchars);
+                i += url.chars().count();
+                links.push((start..nchars, url));
+                continue;
+            }
+        }
+        buf.push(cs[i]);
+        i += 1;
+    }
+    push(&mut job, &buf, fmt(bold, ital, false, false), &mut nchars);
+    let r = ui.add(egui::Label::new(job.clone()).selectable(links.is_empty()).sense(if links.is_empty() { Sense::hover() } else { Sense::click() }));
+    if !links.is_empty() {
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        let at = |pos: egui::Pos2| {
+            let c = galley.cursor_from_pos(pos - r.rect.min).index;
+            links.iter().find(|(rg, _)| rg.contains(&c)).map(|(_, u)| u.clone())
+        };
+        if let Some(u) = r.hover_pos().and_then(at) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            r.clone().on_hover_text(&u);
+            if r.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(u));
+            }
+        }
+    }
+    r.rect
+}
+
+/// Fenced code block with syntax colours, language label and copy button. Returns true on copy.
+fn code_block(ui: &mut egui::Ui, p: Pal, lang: &str, code: &str) -> bool {
+    let mut copy = false;
+    Frame::new().fill(p.code).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if lang.is_empty() { "code" } else { lang }).size(11.0).color(p.weak));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let id = ui.id().with(("copied", code.len(), lang));
+                let t = ui.ctx().data(|d| d.get_temp::<f64>(id));
+                let now = ui.input(|i| i.time);
+                let label = if t.is_some_and(|t| now - t < 1.5) { "✓ Kopiert" } else { "⧉ Kopieren" };
+                if ui.add(egui::Button::new(RichText::new(label).size(11.0).color(p.weak)).frame(false)).clicked() {
+                    copy = true;
+                    ui.ctx().data_mut(|d| d.insert_temp(id, now));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
+                }
+            });
+        });
+        ui.add_space(2.0);
+        let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
+        let lang = match lang.to_lowercase().as_str() {
+            "" => "txt".to_string(),
+            "rust" => "rs".into(),
+            "python" => "py".into(),
+            "javascript" | "jsx" => "js".into(),
+            "typescript" | "tsx" => "ts".into(),
+            "powershell" | "ps1" | "pwsh" => "ps1".into(),
+            "bash" | "shell" | "sh" | "zsh" => "sh".into(),
+            "csharp" | "c#" => "cs".into(),
+            "c++" | "cpp" => "cpp".into(),
+            "golang" => "go".into(),
+            "yml" => "yaml".into(),
+            "markdown" => "md".into(),
+            l => l.to_string(),
+        };
+        egui::ScrollArea::horizontal().id_salt(("code", code.len())).show(ui, |ui| {
+            let job = egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), &theme, code, &lang);
+            ui.add(egui::Label::new(job).selectable(true).extend());
+        });
+    });
+    if copy {
+        ui.ctx().copy_text(code.to_string());
+    }
+    copy
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(key: i32) -> i16;
+    fn GetForegroundWindow() -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+}
+
+/// True while Ctrl+V is held and a Leaf window is in the foreground.
+fn ctrl_v_down() -> bool {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        pid == std::process::id() && GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x56) < 0
+    }
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+fn open_path(path: &str) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer").arg(path).creation_flags(0x0800_0000).spawn();
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+fn save_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    e.set_color(png::ColorType::Rgba);
+    e.set_depth(png::BitDepth::Eight);
+    e.write_header().and_then(|mut w| w.write_image_data(rgba)).map_err(|e| e.to_string())
 }
 
 fn bar(ui: &mut egui::Ui, p: Pal, l: &Limit) {
