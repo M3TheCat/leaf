@@ -42,6 +42,7 @@ Claude Code and Codex are great, but they live in the terminal. Leaf puts them, 
 | 🦙 **Local model manager** | Download models from a built-in catalogue (Qwen 4, Qwen 3.8, Qwen 3, Gemma 3, Llama, DeepSeek R1, GPT-OSS, Mistral) or any Ollama / Hugging Face name, with progress and cancel |
 | 🧮 **GPU / RAM placement** | Leaf reads your VRAM and RAM and rates each model: fully on the GPU, split between GPU and RAM, or too big. Per model you can choose *Auto*, *All GPU*, *CPU only* or a GPU-layer slider. A bar shows the real split once a model is loaded |
 | 🌗 **Themes** | Light, dark or follow Windows, with four text sizes |
+| 🪟 **Transparency** | A slider from 0 to 100 % makes the window background see-through (text, bubbles and settings stay readable) |
 
 ## Getting started
 

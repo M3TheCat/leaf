@@ -26,6 +26,14 @@ struct Pal {
     code: Color32,
     input: Color32,
     err: Color32,
+    a: f32, // window opacity 0..1 for the big background panels (1 = opaque)
+}
+
+impl Pal {
+    /// Colour of a large background surface, faded by the transparency slider.
+    fn glass(&self, c: Color32) -> Color32 {
+        c.gamma_multiply(self.a)
+    }
 }
 
 fn hex(v: u32) -> Color32 {
@@ -44,6 +52,7 @@ fn pal(dark: bool) -> Pal {
             code: hex(0x212121),
             input: hex(0x212121),
             err: hex(0xf87171),
+            a: 1.0,
         }
     } else {
         Pal {
@@ -56,16 +65,17 @@ fn pal(dark: bool) -> Pal {
             code: hex(0xf6f6f6),
             input: hex(0xffffff),
             err: hex(0xdc2626),
+            a: 1.0,
         }
     }
 }
 
-fn apply_theme(ctx: &egui::Context, dark: bool) {
+fn apply_theme(ctx: &egui::Context, dark: bool, a: f32) {
     let p = pal(dark);
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    v.panel_fill = p.bg;
-    v.window_fill = p.bg;
+    v.panel_fill = p.bg.gamma_multiply(a);
+    v.window_fill = p.bg; // popups and menus stay readable
     v.extreme_bg_color = p.input;
     v.faint_bg_color = p.bubble;
     v.code_bg_color = p.code;
@@ -127,7 +137,7 @@ struct App {
     tab: usize,
     confirm_clear: bool,
     dark: bool, // effective theme (may follow Windows)
-    themed: Option<bool>,
+    themed: Option<(bool, u32)>,
     focused: bool,
     setup: Arc<Mutex<backend::Setup>>,
     was_busy: bool,
@@ -443,7 +453,7 @@ impl App {
     // ---------- UI ----------
 
     fn sidebar(&mut self, ctx: &egui::Context, p: Pal) {
-        let frame = Frame::new().fill(p.side).inner_margin(Margin::same(12));
+        let frame = Frame::new().fill(p.glass(p.side)).inner_margin(Margin::same(12));
         egui::SidePanel::left("side").exact_width(240.0).resizable(false).frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("🍃").size(20.0).color(LEAF));
@@ -550,7 +560,7 @@ impl App {
     }
 
     fn composer(&mut self, ctx: &egui::Context, p: Pal) {
-        let frame = Frame::new().fill(p.bg).inner_margin(Margin { left: 0, right: 0, top: 6, bottom: 18 });
+        let frame = Frame::new().fill(p.glass(p.bg)).inner_margin(Margin { left: 0, right: 0, top: 6, bottom: 18 });
         egui::TopBottomPanel::bottom("composer").frame(frame).show_separator_line(false).show(ctx, |ui| {
             let (mut do_send, mut do_stop, mut do_paste) = (false, false, false);
             column(ui, WIDTH, |ui| {
@@ -565,7 +575,7 @@ impl App {
                     ui.add_space(4.0);
                 }
                 Frame::new()
-                    .fill(p.input)
+                    .fill(p.input.gamma_multiply(p.a.max(0.45))) // keep the input box visible
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(22)
                     .inner_margin(Margin::symmetric(16, 12))
@@ -725,7 +735,7 @@ impl App {
     }
 
     fn messages(&mut self, ctx: &egui::Context, p: Pal) {
-        egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().fill(p.glass(p.bg))).show(ctx, |ui| {
             // drag & drop: overlay while hovering, attach on drop
             let (hovering, dropped) = ui.input(|i| {
                 (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>())
@@ -909,6 +919,9 @@ impl App {
             if let Some(i) = seg(ui, p, &["Klein", "Normal", "Groß", "Sehr groß"], cur) {
                 self.d.zoom = SIZES[i];
             }
+        });
+        item(ui, p, "Transparenz", "Macht das Fenster durchsichtig. 0 % = normal, 100 % = nur Text und Eingabefeld bleiben sichtbar.", |ui| {
+            ui.add(egui::Slider::new(&mut self.d.transparency, 0..=100).suffix(" %").trailing_fill(true));
         });
         item(ui, p, "Arbeitsschritte anzeigen", "Zeigt Befehle und Dateiänderungen der Modelle im Chat.", |ui| {
             switch(ui, p, &mut self.d.show_tools);
@@ -1380,15 +1393,21 @@ fn seg(ui: &mut egui::Ui, p: Pal, opts: &[&str], sel: usize) -> Option<usize> {
 }
 
 impl eframe::App for App {
+    /// Fully transparent clear colour; the panels paint their own (fadeable) backgrounds.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.dark = if self.d.follow_system {
             ctx.system_theme().map_or(self.d.dark, |t| t == egui::Theme::Dark)
         } else {
             self.d.dark
         };
-        if self.themed != Some(self.dark) {
-            apply_theme(ctx, self.dark);
-            self.themed = Some(self.dark);
+        let a = 1.0 - self.d.transparency.min(100) as f32 / 100.0;
+        if self.themed != Some((self.dark, self.d.transparency)) {
+            apply_theme(ctx, self.dark, a);
+            self.themed = Some((self.dark, self.d.transparency));
         }
         if (ctx.zoom_factor() - self.d.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(self.d.zoom);
@@ -1399,7 +1418,8 @@ impl eframe::App for App {
             self.refresh_models(ctx); // after an install, Ollama may now be running
         }
         self.was_busy = busy;
-        let p = pal(self.dark);
+        let mut p = pal(self.dark);
+        p.a = a;
         self.sidebar(ctx, p);
         self.composer(ctx, p);
         self.messages(ctx, p);
@@ -1991,6 +2011,7 @@ fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Leaf")
+            .with_transparent(true)
             .with_inner_size([1080.0, 740.0])
             .with_min_inner_size([700.0, 460.0])
             .with_icon(egui::IconData { rgba: include_bytes!("../assets/leaf.rgba").to_vec(), width: 64, height: 64 }),
